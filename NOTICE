@@ -1,0 +1,24 @@
+Verglas
+Copyright 2026 buntatoes
+
+This software is original work licensed under the Apache License, Version 2.0.
+It contains zero third-party source code or vendored shader implementations.
+
+Algorithms in Verglas are clean-room implementations informed by standard
+published computer graphics and numerical analysis literature:
+
+- J. H. Halton, "On the efficiency of certain quasi-random sequences of points
+  in evaluating multi-dimensional integrals," Numerische Mathematik 2(1), 1960.
+- E. Catmull and R. Rom, "A Class of Local Interpolating Splines," in Computer
+  Aided Geometric Design, Academic Press, 1974.
+- W. Förstner and E. Gülch, "A Fast Operator for Detection and Precise Location
+  of Distinct Points, Corners and Centres of Circular Features," ISPRS
+  Intercommission Conference on Fast Processing of Photogrammetric Data, 1987.
+- C. Tomasi and R. Manduchi, "Bilateral Filtering for Gray and Color Images,"
+  IEEE International Conference on Computer Vision (ICCV), 1998.
+- H. S. Malvar and G. J. Sullivan, "YCoCg-R: A Color Space with RGB
+  Reversibility and Low Dynamic Range," JVT-I014r3, 2003.
+- B. Karis, "High-Quality Temporal Supersampling," Advances in Real-Time
+  Rendering in Games, ACM SIGGRAPH 2014 Courses.
+- M. Salvi, "An Excursion in Temporal Supersampling," Game Developers
+  Conference (GDC), 2016.

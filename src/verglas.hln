@@ -8,7 +8,7 @@ priv const vg_abi_version_val: U32 = 1
 priv const vg_min_render_dim: U32 = 64
 priv const vg_base_jitter_phases: U32 = 8
 priv const vg_max_jitter_phases: U32 = 128
-priv const vg_rcas_lobe_limit: F32 = 0.1875
+priv const vg_laplacian_gain_limit: F32 = 1.15
 
 @[repr(U32)]
 enum VerglasQuality
@@ -550,7 +550,7 @@ def verglas_apply_jitter_mat4(
 end
 
 # ---------------------------------------------------------------------------
-# RCAS attenuation math
+# Perceptual Laplacian sharpening gain helpers (C ABI kept as verglas_rcas_*)
 # ---------------------------------------------------------------------------
 
 @[nogc]
@@ -563,8 +563,8 @@ def verglas_rcas_sharpness_stop(sharpness_norm: F32) -> F32
   if s <= 0.0
     return 0.0
   end
-  # Smooth monotonic response from 0.0 at off up to 1.0 at full sharpness.
-  s * vg_exp2_f32(-(1.0 - s) * 2.0)
+  # Linear perceptual Laplacian detail gain from 0.0 (off) up to 1.15 (full).
+  s * vg_laplacian_gain_limit
 end
 
 @[nogc]
@@ -579,7 +579,7 @@ end
 @[nogc]
 @[export]
 def verglas_rcas_peak_limit() -> F32
-  vg_rcas_lobe_limit
+  vg_laplacian_gain_limit
 end
 
 # ---------------------------------------------------------------------------

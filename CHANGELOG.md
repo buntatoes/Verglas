@@ -6,6 +6,10 @@ All notable changes to `verglas` are documented in this file.
 
 ### Changed
 - Relicensed `verglas` under the Apache License, Version 2.0 (`Apache-2.0`).
+- Replaced `shaders/verglas_spatial_upscale.comp` with a clean-room 2x2 structure-tensor elliptical Lanczos-2 upscaler in `sqrt` HDR space (3x3 Sobel gradients, closed-form structure-tensor eigenvalues/coherence, 4x4 tangent/normal elliptical Lanczos-2 reconstruction, and 2x2 anti-ringing clamp), preserving the existing descriptor and `VerglasSpatialPush` ABI.
+- Replaced `shaders/verglas_rcas.comp` and matching `verglas_rcas_*` helpers in `src/verglas.hln` with a clean-room contrast-damped 5-tap perceptual Laplacian sharpener in `sqrt` HDR space (`gain = clamp(sharpness, 0.0, 1.0) * 1.15`, smooth noise gate, halo damping, and 5-tap min/max clamping), preserving all existing exported C-ABI signatures and `VerglasRcasPush`.
+- Replaced `sample_history_catmull_rom` in `shaders/verglas_temporal.comp` with a direct separable 4x4 Catmull-Rom evaluator using the classical 1974 cubic basis functions and 2x2 anti-ringing clamping.
+- Added `SPDX-License-Identifier: Apache-2.0` headers across all seven compute shaders in `shaders/` and added `NOTICE` documenting original Apache-2.0 authorship and published computer graphics references.
 
 ### Added
 - Standalone `@[nogc]` H core (`src/verglas.hln`) with C ABI exports (`--shared --no-gc --emit-c-header` and `--freestanding` object builds) and zero external runtime or libm dependencies.

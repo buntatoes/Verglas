@@ -1,5 +1,6 @@
 #version 450
 // SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
 // 3-channel reactive and thin-geometry stability mask generator for temporal upscaling.
 //
 // Output layout (rgba16f by default; directly portable to rgba8 since all channels are in [0, 1]):

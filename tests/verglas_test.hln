@@ -186,14 +186,14 @@ end
 
 def test_rcas_sharpness_stop() -> Void
   nan_f32: F32 = bitcast[F32](0x7FC00000.to_u32)
-  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(0.0), 0.0, 0.000001), "stop 0.0")
-  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(1.0), 1.0, 0.00001), "stop 1.0")
-  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(-0.5), 0.0, 0.000001), "stop clamp low")
-  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(2.0), 1.0, 0.00001), "stop clamp high")
-  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(nan_f32), 0.0, 0.000001), "stop NaN safe")
-  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(0.5), 0.25, 0.00001), "stop 0.5 == 0.25")
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(0.0), 0.0, 0.000001), "gain 0.0")
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(1.0), 1.15, 0.00001), "gain 1.0 == 1.15")
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(-0.5), 0.0, 0.000001), "gain clamp low")
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(2.0), 1.15, 0.00001), "gain clamp high")
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(nan_f32), 0.0, 0.000001), "gain NaN safe")
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(0.5), 0.575, 0.00001), "gain 0.5 == 0.575")
   t.assert(approx_eq(verglas.verglas_rcas_stops_from_percent(75.0), verglas.verglas_rcas_sharpness_stop(0.75), 0.000001), "percent helper")
-  t.assert(approx_eq(verglas.verglas_rcas_peak_limit(), 0.1875, 0.000001), "peak limit 3/16")
+  t.assert(approx_eq(verglas.verglas_rcas_peak_limit(), 1.15, 0.000001), "laplacian peak gain 1.15")
 
   # Strict monotonicity across [0.0, 1.0]
   prev: F32 = -1.0
@@ -201,7 +201,7 @@ def test_rcas_sharpness_stop() -> Void
   while step <= 20
     s: F32 = step.to_f32 * 0.05
     v: F32 = verglas.verglas_rcas_sharpness_stop(s)
-    t.assert(v > prev, "rcas stop strictly increasing")
+    t.assert(v > prev, "laplacian gain strictly increasing")
     prev = v
     step += 1
   end
