@@ -1,0 +1,465 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+
+import "std/test" as t
+import verglas
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+def approx_eq(a: F32, b: F32, eps: F32) -> Bool
+  abs_f32(a - b) <= eps
+end
+
+def mat4_identity() -> verglas.VerglasMat4
+  m = verglas.VerglasMat4.zero()
+  m.m[0] = 1.0
+  m.m[5] = 1.0
+  m.m[10] = 1.0
+  m.m[15] = 1.0
+  m
+end
+
+def test_abi_and_presets() -> Void
+  t.assert_eq_u64(verglas.verglas_abi_version().to_u64, 1, "abi version")
+  t.assert(approx_eq(verglas.verglas_quality_scale_factor(0), 1.0, 0.000001), "NativeAA 1.0x")
+  t.assert(approx_eq(verglas.verglas_quality_scale_factor(1), 1.3, 0.000001), "UltraQuality 1.3x")
+  t.assert(approx_eq(verglas.verglas_quality_scale_factor(2), 1.5, 0.000001), "Quality 1.5x")
+  t.assert(approx_eq(verglas.verglas_quality_scale_factor(3), 1.7, 0.000001), "Balanced 1.7x")
+  t.assert(approx_eq(verglas.verglas_quality_scale_factor(4), 2.0, 0.000001), "Performance 2.0x")
+  t.assert(approx_eq(verglas.verglas_quality_scale_factor(5), 3.0, 0.000001), "UltraPerformance 3.0x")
+  t.assert(approx_eq(verglas.verglas_quality_scale_factor(99), 1.0, 0.000001), "invalid preset fallback")
+end
+
+def check_even_extent(ext: verglas.VerglasExtent, out_w: U32, out_h: U32, expected_w: U32, expected_h: U32) -> Void
+  t.assert(ext.width >= 64, "width >= 64")
+  t.assert(ext.height >= 64, "height >= 64")
+  t.assert_eq_u64((ext.width % 2).to_u64, 0, "width even")
+  t.assert_eq_u64((ext.height % 2).to_u64, 0, "height even")
+  if out_w >= 64
+    t.assert(ext.width <= out_w, "width <= output")
+  end
+  if out_h >= 64
+    t.assert(ext.height <= out_h, "height <= output")
+  end
+  t.assert_eq_u64(ext.width.to_u64, expected_w.to_u64, "expected scaled width")
+  t.assert_eq_u64(ext.height.to_u64, expected_h.to_u64, "expected scaled height")
+end
+
+def test_scaled_extents() -> Void
+  # Standard 1080p presets
+  check_even_extent(verglas.verglas_scaled_extent(1920, 1080, 0), 1920, 1080, 1920, 1080)
+  check_even_extent(verglas.verglas_scaled_extent(1920, 1080, 1), 1920, 1080, 1478, 832)
+  check_even_extent(verglas.verglas_scaled_extent(1920, 1080, 2), 1920, 1080, 1280, 720)
+  check_even_extent(verglas.verglas_scaled_extent(1920, 1080, 3), 1920, 1080, 1130, 636)
+  check_even_extent(verglas.verglas_scaled_extent(1920, 1080, 4), 1920, 1080, 960, 540)
+  check_even_extent(verglas.verglas_scaled_extent(1920, 1080, 5), 1920, 1080, 640, 360)
+
+  # Non-even intermediate dimensions at 1366x768
+  check_even_extent(verglas.verglas_scaled_extent(1366, 768, 0), 1366, 768, 1366, 768)
+  check_even_extent(verglas.verglas_scaled_extent(1366, 768, 1), 1366, 768, 1052, 592)
+  check_even_extent(verglas.verglas_scaled_extent(1366, 768, 2), 1366, 768, 912, 512)
+  check_even_extent(verglas.verglas_scaled_extent(1366, 768, 3), 1366, 768, 804, 452)
+  check_even_extent(verglas.verglas_scaled_extent(1366, 768, 4), 1366, 768, 684, 384)
+  check_even_extent(verglas.verglas_scaled_extent(1366, 768, 5), 1366, 768, 456, 256)
+
+  # 4K 3840x2160
+  check_even_extent(verglas.verglas_scaled_extent(3840, 2160, 2), 3840, 2160, 2560, 1440)
+  check_even_extent(verglas.verglas_scaled_extent(3840, 2160, 4), 3840, 2160, 1920, 1080)
+  check_even_extent(verglas.verglas_scaled_extent(3840, 2160, 5), 3840, 2160, 1280, 720)
+
+  # Odd output clamping and minimum 64x64 guard
+  check_even_extent(verglas.verglas_scaled_extent(1365, 767, 0), 1365, 767, 1364, 766)
+  check_even_extent(verglas.verglas_scaled_extent(128, 96, 5), 128, 96, 64, 64)
+  check_even_extent(verglas.verglas_scaled_extent(32, 32, 0), 32, 32, 64, 64)
+end
+
+def test_halton_sequence() -> Void
+  t.assert(approx_eq(verglas.verglas_halton(1, 0), 0.0, 0.000001), "base 0 returns 0")
+  t.assert(approx_eq(verglas.verglas_halton(1, 1), 0.0, 0.000001), "base 1 returns 0")
+
+  # Known Halton(2) prefix: 1/2, 1/4, 3/4, 1/8, 5/8, 3/8, 7/8
+  t.assert(approx_eq(verglas.verglas_halton(1, 2), 0.5, 0.000001), "H2[1]")
+  t.assert(approx_eq(verglas.verglas_halton(2, 2), 0.25, 0.000001), "H2[2]")
+  t.assert(approx_eq(verglas.verglas_halton(3, 2), 0.75, 0.000001), "H2[3]")
+  t.assert(approx_eq(verglas.verglas_halton(4, 2), 0.125, 0.000001), "H2[4]")
+  t.assert(approx_eq(verglas.verglas_halton(5, 2), 0.625, 0.000001), "H2[5]")
+  t.assert(approx_eq(verglas.verglas_halton(6, 2), 0.375, 0.000001), "H2[6]")
+  t.assert(approx_eq(verglas.verglas_halton(7, 2), 0.875, 0.000001), "H2[7]")
+
+  # Known Halton(3) prefix: 1/3, 2/3, 1/9, 4/9, 7/9
+  t.assert(approx_eq(verglas.verglas_halton(1, 3), 1.0 / 3.0, 0.000001), "H3[1]")
+  t.assert(approx_eq(verglas.verglas_halton(2, 3), 2.0 / 3.0, 0.000001), "H3[2]")
+  t.assert(approx_eq(verglas.verglas_halton(3, 3), 1.0 / 9.0, 0.000001), "H3[3]")
+  t.assert(approx_eq(verglas.verglas_halton(4, 3), 4.0 / 9.0, 0.000001), "H3[4]")
+  t.assert(approx_eq(verglas.verglas_halton(5, 3), 7.0 / 9.0, 0.000001), "H3[5]")
+
+  # Distribution check over 32 samples (Performance period)
+  sum_x: F32 = 0.0
+  sum_y: F32 = 0.0
+  i: U32 = 0
+  while i < 32
+    jx: F32 = 0.0
+    jy: F32 = 0.0
+    p: U32 = verglas.verglas_jitter_offset_scaled(i, 960, 540, 1920, 1080, &jx, &jy)
+    t.assert_eq_u64(p.to_u64, 32, "performance phase len")
+    t.assert(jx >= -0.5 and jx <= 0.5, "jx within [-0.5, 0.5]")
+    t.assert(jy >= -0.5 and jy <= 0.5, "jy within [-0.5, 0.5]")
+    sum_x = sum_x + jx
+    sum_y = sum_y + jy
+    i += 1
+  end
+  t.assert(abs_f32(sum_x / 32.0) < 0.08, "halton x mean centered")
+  t.assert(abs_f32(sum_y / 32.0) < 0.08, "halton y mean centered")
+end
+
+def test_jitter_phase_scaling() -> Void
+  t.assert_eq_u64(verglas.verglas_jitter_phase_count(1920, 1920).to_u64, 8, "NativeAA phase")
+  t.assert_eq_u64(verglas.verglas_jitter_phase_count(1478, 1920).to_u64, 14, "UltraQuality phase")
+  t.assert_eq_u64(verglas.verglas_jitter_phase_count(1280, 1920).to_u64, 18, "Quality phase")
+  t.assert_eq_u64(verglas.verglas_jitter_phase_count(1130, 1920).to_u64, 23, "Balanced phase")
+  t.assert_eq_u64(verglas.verglas_jitter_phase_count(960, 1920).to_u64, 32, "Performance phase")
+  t.assert_eq_u64(verglas.verglas_jitter_phase_count(640, 1920).to_u64, 72, "UltraPerformance phase")
+  t.assert_eq_u64(verglas.verglas_jitter_phase_count(0, 1920).to_u64, 8, "zero render_w fallback")
+  t.assert_eq_u64(verglas.verglas_jitter_phase_count(100, 1000).to_u64, 128, "phase clamp max 128")
+
+  # Period wrap check for 5-arg helper (base phase 8)
+  jx0: F32 = 0.0
+  jy0: F32 = 0.0
+  jx8: F32 = 0.0
+  jy8: F32 = 0.0
+  p0: U32 = verglas.verglas_jitter_offset(0, 1280, 720, &jx0, &jy0)
+  p8: U32 = verglas.verglas_jitter_offset(8, 1280, 720, &jx8, &jy8)
+  t.assert_eq_u64(p0.to_u64, 8, "default phase 8")
+  t.assert_eq_u64(p8.to_u64, 8, "wrapped phase 8")
+  t.assert(approx_eq(jx0, jx8, 0.000001), "jx periodic wrap")
+  t.assert(approx_eq(jy0, jy8, 0.000001), "jy periodic wrap")
+
+  # Null pointer safety
+  _ = verglas.verglas_jitter_offset(1, 1280, 720, nil, nil)
+
+  # NDC conversion check
+  ndc: verglas.VerglasVec2 = verglas.verglas_jitter_ndc(0, 1280, 720, 1920, 1080)
+  t.assert(approx_eq(ndc.x, 0.0, 0.000001), "H2[1]-0.5 == 0 -> ndc.x == 0")
+  expected_y: F32 = ((1.0 / 3.0) - 0.5) * (2.0 / 720.0)
+  t.assert(approx_eq(ndc.y, expected_y, 0.000001), "ndc.y matches Halton(3)")
+end
+
+def test_apply_jitter_mat4() -> Void
+  # Right-handed perspective matrix (m[11] = -1, m[15] = 0)
+  rh = verglas.VerglasMat4.zero()
+  rh.m[0] = 1.5
+  rh.m[5] = 2.0
+  rh.m[10] = -1.001
+  rh.m[11] = -1.0
+  rh.m[14] = -0.1
+  verglas.verglas_apply_jitter_mat4(&rh, 0.25, -0.5, 1000, 500)
+  # jx_ndc = 0.0005, jy_ndc = -0.002 -> multiplied by m[11] = -1.0
+  t.assert(approx_eq(rh.m[8], -0.0005, 0.0000001), "RH persp m[8] jitter")
+  t.assert(approx_eq(rh.m[9], 0.002, 0.0000001), "RH persp m[9] jitter")
+  t.assert(approx_eq(rh.m[0], 1.5, 0.0000001), "RH persp m[0] unchanged")
+
+  # Left-handed perspective matrix (m[11] = +1)
+  lh = verglas.VerglasMat4.zero()
+  lh.m[11] = 1.0
+  verglas.verglas_apply_jitter_mat4(&lh, 0.25, -0.5, 1000, 500)
+  t.assert(approx_eq(lh.m[8], 0.0005, 0.0000001), "LH persp m[8] jitter")
+  t.assert(approx_eq(lh.m[9], -0.002, 0.0000001), "LH persp m[9] jitter")
+
+  # Orthographic matrix (m[15] = 1)
+  ortho = mat4_identity()
+  verglas.verglas_apply_jitter_mat4(&ortho, 0.5, 0.25, 100, 200)
+  t.assert(approx_eq(ortho.m[12], 0.01, 0.000001), "ortho m[12] jitter")
+  t.assert(approx_eq(ortho.m[13], 0.0025, 0.000001), "ortho m[13] jitter")
+
+  # Guards: null, zero dims, NaN
+  verglas.verglas_apply_jitter_mat4(nil, 0.5, 0.5, 100, 100)
+  verglas.verglas_apply_jitter_mat4(&ortho, 0.5, 0.5, 0, 100)
+  nan_f32: F32 = bitcast[F32](0x7FC00000.to_u32)
+  verglas.verglas_apply_jitter_mat4_ndc(&ortho, nan_f32, 0.5)
+  t.assert(approx_eq(ortho.m[12], 0.01, 0.000001), "guards leave matrix intact")
+end
+
+def test_rcas_sharpness_stop() -> Void
+  nan_f32: F32 = bitcast[F32](0x7FC00000.to_u32)
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(0.0), 0.0, 0.000001), "stop 0.0")
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(1.0), 1.0, 0.00001), "stop 1.0")
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(-0.5), 0.0, 0.000001), "stop clamp low")
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(2.0), 1.0, 0.00001), "stop clamp high")
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(nan_f32), 0.0, 0.000001), "stop NaN safe")
+  t.assert(approx_eq(verglas.verglas_rcas_sharpness_stop(0.5), 0.25, 0.00001), "stop 0.5 == 0.25")
+  t.assert(approx_eq(verglas.verglas_rcas_stops_from_percent(75.0), verglas.verglas_rcas_sharpness_stop(0.75), 0.000001), "percent helper")
+  t.assert(approx_eq(verglas.verglas_rcas_peak_limit(), 0.1875, 0.000001), "peak limit 3/16")
+
+  # Strict monotonicity across [0.0, 1.0]
+  prev: F32 = -1.0
+  step: U32 = 0
+  while step <= 20
+    s: F32 = step.to_f32 * 0.05
+    v: F32 = verglas.verglas_rcas_sharpness_stop(s)
+    t.assert(v > prev, "rcas stop strictly increasing")
+    prev = v
+    step += 1
+  end
+end
+
+def test_depth_and_reprojection() -> Void
+  # Standard [0, 1] depth: near=0.1, far=100.0
+  t.assert(approx_eq(verglas.verglas_linearize_depth(0.0, 0.1, 100.0, 0), 0.1, 0.0001), "std near")
+  t.assert(approx_eq(verglas.verglas_linearize_depth(1.0, 0.1, 100.0, 0), 100.0, 0.001), "std far")
+  # Reversed-Z [1, 0] depth
+  t.assert(approx_eq(verglas.verglas_linearize_depth(1.0, 0.1, 100.0, 1), 0.1, 0.0001), "revz near")
+  t.assert(approx_eq(verglas.verglas_linearize_depth(0.0, 0.1, 100.0, 1), 100.0, 0.001), "revz far")
+  t.assert(approx_eq(verglas.verglas_linearize_depth(0.5, 0.1, 100.0, 0), verglas.verglas_linearize_depth(0.5, 0.1, 100.0, 1), 0.0001), "mid matches")
+
+  # Depth confidence
+  t.assert(approx_eq(verglas.verglas_depth_delta_confidence(10.0, 10.0, 0.05), 1.0, 0.000001), "equal depth conf 1")
+  t.assert(approx_eq(verglas.verglas_depth_delta_confidence(10.0, 10.4, 0.05), 1.0, 0.000001), "small delta conf 1")
+  mid_c: F32 = verglas.verglas_depth_delta_confidence(10.0, 9.0, 0.05)
+  t.assert(mid_c > 0.0 and mid_c < 1.0, "mid delta fades smoothly")
+  t.assert(approx_eq(verglas.verglas_depth_delta_confidence(10.0, 5.0, 0.05), 0.0, 0.000001), "large delta conf 0")
+
+  # UV reprojection bounds
+  ok_rp: verglas.VerglasReprojectResult = verglas.verglas_reproject_uv(0.5, 0.5, 0.1, -0.2, 1.0, 1.0, 0.5, 0.5)
+  t.assert_eq_u64(ok_rp.valid.to_u64, 1, "in-bounds reproject valid")
+  t.assert(approx_eq(ok_rp.prev_uv_x, 0.6, 0.000001), "prev_uv_x")
+  t.assert(approx_eq(ok_rp.prev_uv_y, 0.3, 0.000001), "prev_uv_y")
+  oob_rp: verglas.VerglasReprojectResult = verglas.verglas_reproject_uv(0.95, 0.5, 0.2, 0.0, 1.0, 1.0, 0.5, 0.5)
+  t.assert_eq_u64(oob_rp.valid.to_u64, 0, "oob reproject invalid")
+
+  # Matrix unproject -> prev_vp reproject: identity gives zero velocity
+  id = mat4_identity()
+  id_rp: verglas.VerglasReprojectResult = verglas.verglas_unproject_reproject(0.25, 0.75, 0.4, &id, &id)
+  t.assert_eq_u64(id_rp.valid.to_u64, 1, "identity unproject valid")
+  t.assert(approx_eq(id_rp.velocity_x, 0.0, 0.000001), "identity vel x == 0")
+  t.assert(approx_eq(id_rp.velocity_y, 0.0, 0.000001), "identity vel y == 0")
+
+  # Shift previous frame right by +0.2 in NDC (+0.1 in UV)
+  shifted = mat4_identity()
+  shifted.m[12] = 0.2
+  sh_rp: verglas.VerglasReprojectResult = verglas.verglas_unproject_reproject(0.4, 0.5, 0.5, &id, &shifted)
+  t.assert_eq_u64(sh_rp.valid.to_u64, 1, "shifted unproject valid")
+  t.assert(approx_eq(sh_rp.prev_uv_x, 0.5, 0.00001), "shifted prev_uv_x")
+  t.assert(approx_eq(sh_rp.velocity_x, 0.1, 0.00001), "shifted velocity_x")
+end
+
+def test_scene_cut_and_framegen_state_machine() -> Void
+  # Direct scene-cut detection
+  t.assert_eq_u64(verglas.verglas_detect_scene_cut(0.5, 0.52, 0.05, 0.45, 0.35).to_u64, 0, "steady no cut")
+  t.assert_eq_u64(verglas.verglas_detect_scene_cut(0.2, 0.9, 0.05, 0.45, 0.35).to_u64, 1, "luma jump cut")
+  t.assert_eq_u64(verglas.verglas_detect_scene_cut(0.5, 0.5, 0.6, 0.45, 0.35).to_u64, 1, "motion spike cut")
+  nan_f32: F32 = bitcast[F32](0x7FC00000.to_u32)
+  t.assert_eq_u64(verglas.verglas_detect_scene_cut(nan_f32, 0.5, 0.0, 0.45, 0.35).to_u64, 1, "NaN triggers cut")
+
+  # Disabled state
+  ctx = verglas.VerglasFrameGenContext.zero()
+  verglas.verglas_fg_init(&ctx, 0, 0.45, 0.35)
+  s_dis: verglas.VerglasFrameGenState = verglas.verglas_fg_step(&ctx, 0.5, 0.02, 16.0, 0.9)
+  t.assert_eq_u64(s_dis.to_u32.to_u64, verglas.VerglasFrameGenState.disabled.to_u32.to_u64, "disabled stays disabled")
+  t.assert(approx_eq(ctx.pacing_interval_ms, 16.0, 0.0001), "disabled pacing == base")
+
+  # Enable -> warmup Ready -> Interpolated -> low flow Ready -> luma cut ResetOnCut -> recovery
+  verglas.verglas_fg_set_enabled(&ctx, 1)
+  s0: verglas.VerglasFrameGenState = verglas.verglas_fg_step(&ctx, 0.4, 0.02, 16.0, 0.9)
+  t.assert_eq_u64(s0.to_u32.to_u64, verglas.VerglasFrameGenState.ready.to_u32.to_u64, "warmup Ready")
+  t.assert(approx_eq(ctx.pacing_interval_ms, 16.0, 0.0001), "warmup pacing == base")
+
+  s1: verglas.VerglasFrameGenState = verglas.verglas_fg_step(&ctx, 0.42, 0.03, 16.0, 0.85)
+  t.assert_eq_u64(s1.to_u32.to_u64, verglas.VerglasFrameGenState.interpolated.to_u32.to_u64, "steady Interpolated")
+  t.assert(approx_eq(ctx.pacing_interval_ms, 8.0, 0.0001), "interpolated pacing halved")
+  t.assert_eq_u64(ctx.interpolated_count.to_u64, 1, "interp count 1")
+
+  s2: verglas.VerglasFrameGenState = verglas.verglas_fg_step(&ctx, 0.43, 0.04, 16.0, 0.1)
+  t.assert_eq_u64(s2.to_u32.to_u64, verglas.VerglasFrameGenState.ready.to_u32.to_u64, "low confidence Ready")
+  t.assert(approx_eq(ctx.pacing_interval_ms, 16.0, 0.0001), "low conf pacing == base")
+
+  s3: verglas.VerglasFrameGenState = verglas.verglas_fg_step(&ctx, 0.95, 0.05, 16.0, 0.9)
+  t.assert_eq_u64(s3.to_u32.to_u64, verglas.VerglasFrameGenState.reset_on_cut.to_u32.to_u64, "luma cut ResetOnCut")
+  t.assert_eq_u64(ctx.cut_count.to_u64, 1, "cut count 1")
+  t.assert(approx_eq(ctx.confidence, 0.0, 0.000001), "cut clears confidence")
+
+  s4: verglas.VerglasFrameGenState = verglas.verglas_fg_step(&ctx, 0.94, 0.02, 16.0, 0.8)
+  t.assert_eq_u64(s4.to_u32.to_u64, verglas.VerglasFrameGenState.ready.to_u32.to_u64, "post-cut warmup Ready")
+
+  s5: verglas.VerglasFrameGenState = verglas.verglas_fg_step(&ctx, 0.93, 0.02, 16.0, 0.8)
+  t.assert_eq_u64(s5.to_u32.to_u64, verglas.VerglasFrameGenState.interpolated.to_u32.to_u64, "post-cut recovers Interpolated")
+
+  verglas.verglas_fg_force_reset(&ctx)
+  t.assert_eq_u64(ctx.state.to_u32.to_u64, verglas.VerglasFrameGenState.reset_on_cut.to_u32.to_u64, "force reset state")
+  t.assert_eq_u64(ctx.cut_count.to_u64, 2, "cut count 2")
+end
+
+def test_ycocg_roundtrip_and_variance_clamp() -> Void
+  # Round-trip check on neutral, primaries, and HDR values
+  r0: F32 = 2.4
+  g0: F32 = 0.75
+  b0: F32 = 0.125
+  ycc: verglas.VerglasVec3 = verglas.verglas_rgb_to_ycocg(r0, g0, b0)
+  rgb: verglas.VerglasVec3 = verglas.verglas_ycocg_to_rgb(ycc.x, ycc.y, ycc.z)
+  t.assert(approx_eq(rgb.x, r0, 0.00001), "ycocg roundtrip r")
+  t.assert(approx_eq(rgb.y, g0, 0.00001), "ycocg roundtrip g")
+  t.assert(approx_eq(rgb.z, b0, 0.00001), "ycocg roundtrip b")
+
+  # Tight 5-sample neighborhood around (0.5, 0.5, 0.5)
+  samples = StaticArray[F32, 15].zero()
+  samples[0] = 0.50
+  samples[1] = 0.50
+  samples[2] = 0.50
+  samples[3] = 0.52
+  samples[4] = 0.50
+  samples[5] = 0.48
+  samples[6] = 0.48
+  samples[7] = 0.52
+  samples[8] = 0.50
+  samples[9] = 0.51
+  samples[10] = 0.49
+  samples[11] = 0.50
+  samples[12] = 0.49
+  samples[13] = 0.51
+  samples[14] = 0.52
+
+  # Outlier history should be clipped tightly near neighborhood
+  clamped: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+    4.0, 0.0, 0.0, &samples[0], 5, 1.25, 10.0, 10.0, 0.0, 0.0
+  )
+  t.assert_eq_u64(clamped.disoccluded.to_u64, 0, "matching depth not disoccluded")
+  t.assert(clamped.r < 0.65 and clamped.r > 0.45, "outlier r clipped tightly")
+  t.assert(clamped.g >= 0.40 and clamped.g <= 0.60, "outlier g stable")
+  t.assert(clamped.b >= 0.40 and clamped.b <= 0.60, "outlier b stable")
+  t.assert(approx_eq(clamped.blend_weight, 0.10, 0.0001), "steady base blend weight 0.10")
+
+  # Disocclusion rejection forces 100% current frame
+  disocc: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+    2.0, 2.0, 2.0, &samples[0], 5, 1.25, 2.0, 15.0, 0.0, 0.0
+  )
+  t.assert_eq_u64(disocc.disoccluded.to_u64, 1, "large depth jump disoccluded")
+  t.assert(approx_eq(disocc.blend_weight, 1.0, 0.000001), "disocclusion weight 1.0")
+  t.assert(approx_eq(disocc.r, 0.50, 0.00001), "disocclusion outputs current pixel")
+
+  # Reactive mask suppresses history ghosting
+  react: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+    0.55, 0.55, 0.55, &samples[0], 5, 1.25, 10.0, 10.0, 1.0, 0.0
+  )
+  t.assert(react.blend_weight > 0.90, "reactive mask shifts weight to current")
+
+  # Lock mask increases history retention on stable surface
+  locked: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+    0.50, 0.50, 0.50, &samples[0], 5, 1.25, 10.0, 10.0, 0.0, 1.0
+  )
+  t.assert(locked.blend_weight < clamped.blend_weight, "lock mask retains more history")
+
+  # Null safety
+  null_res: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+    0.2, 0.3, 0.4, nil, 0, 1.25, 10.0, 10.0, 0.0, 0.0
+  )
+  t.assert(approx_eq(null_res.g, 0.3, 0.000001), "null sample ptr preserves history")
+end
+
+def test_build_push_constants() -> Void
+  pc: verglas.VerglasPushConstants = verglas.verglas_build_push_constants(
+    1280, 720, 1920, 1080, 3, 0.75, 16.6667, 1, 0.1, 200.0
+  )
+  jx: F32 = 0.0
+  jy: F32 = 0.0
+  pjx: F32 = 0.0
+  pjy: F32 = 0.0
+  _ = verglas.verglas_jitter_offset_scaled(3, 1280, 720, 1920, 1080, &jx, &jy)
+  _ = verglas.verglas_jitter_offset_scaled(2, 1280, 720, 1920, 1080, &pjx, &pjy)
+  t.assert_eq_u64(pc.render_width.to_u64, 1280, "pc render_width")
+  t.assert_eq_u64(pc.output_width.to_u64, 1920, "pc output_width")
+  t.assert(approx_eq(pc.jitter_x, jx, 0.000001), "pc jitter_x")
+  t.assert(approx_eq(pc.jitter_y, jy, 0.000001), "pc jitter_y")
+  t.assert(approx_eq(pc.prev_jitter_x, pjx, 0.000001), "pc prev_jitter_x")
+  t.assert(approx_eq(pc.prev_jitter_y, pjy, 0.000001), "pc prev_jitter_y")
+  t.assert(approx_eq(pc.rcas_attenuation, verglas.verglas_rcas_sharpness_stop(0.75), 0.000001), "pc rcas_attenuation")
+  t.assert_eq_u64(pc.reset_history.to_u64, 1, "pc reset_history")
+  t.assert_eq_u64(pc.frame_index.to_u64, 3, "pc frame_index")
+  t.assert(approx_eq(pc.near_plane, 0.1, 0.000001), "pc near_plane")
+  t.assert(approx_eq(pc.far_plane, 200.0, 0.0001), "pc far_plane")
+  t.assert(approx_eq(pc.pre_exposure, 1.0, 0.000001), "pc default pre_exposure")
+  t.assert(approx_eq(pc.prev_pre_exposure, 1.0, 0.000001), "pc default prev_pre_exposure")
+  t.assert(approx_eq(pc.velocity_factor, 0.5, 0.000001), "pc default velocity_factor")
+  t.assert(approx_eq(pc.min_disocc_accum, 0.15, 0.000001), "pc default min_disocc_accum")
+  t.assert_eq_u64(sizeof[verglas.VerglasPushConstants]().to_u64, 80, "VerglasPushConstants 80B")
+end
+
+def test_pre_exposure_karis_velocity_and_disocc_floor() -> Void
+  nan_f32: F32 = bitcast[F32](0x7FC00000.to_u32)
+
+  # Pre-exposure ratio normalization + clamps
+  t.assert(approx_eq(verglas.verglas_pre_exposure_ratio(2.0, 1.0), 2.0, 0.000001), "pre-exp 2x")
+  t.assert(approx_eq(verglas.verglas_pre_exposure_ratio(0.5, 2.0), 0.25, 0.000001), "pre-exp 0.25x")
+  t.assert(approx_eq(verglas.verglas_pre_exposure_ratio(100.0, 1.0), 16.0, 0.000001), "pre-exp high clamp")
+  t.assert(approx_eq(verglas.verglas_pre_exposure_ratio(0.01, 10.0), 0.0625, 0.000001), "pre-exp low clamp")
+  t.assert(approx_eq(verglas.verglas_pre_exposure_ratio(nan_f32, 0.0), 1.0, 0.000001), "pre-exp invalid fallback")
+
+  # Karis luma weighting
+  w_dark: F32 = verglas.verglas_karis_weight(0.0, 0.0, 0.0)
+  w_mid: F32 = verglas.verglas_karis_weight(1.0, 1.0, 1.0)
+  w_hdr: F32 = verglas.verglas_karis_weight(9.0, 9.0, 9.0)
+  t.assert(approx_eq(w_dark, 1.0, 0.000001), "karis dark == 1.0")
+  t.assert(approx_eq(w_mid, 0.5, 0.00001), "karis unit == 0.5")
+  t.assert(approx_eq(w_hdr, 0.1, 0.00001), "karis hdr 9 == 0.1")
+  t.assert(w_hdr < w_mid and w_mid < w_dark, "karis monotonic")
+  t.assert(approx_eq(verglas.verglas_karis_weight(nan_f32, -1.0, -2.0), 1.0, 0.000001), "karis NaN/neg safe")
+
+  # Velocity-factor luminance instability suppression
+  t.assert(approx_eq(verglas.verglas_velocity_factor_weight(0.0, 0.5, 0.0), 0.0, 0.000001), "zero vel gives 0")
+  t.assert(approx_eq(verglas.verglas_velocity_factor_weight(4.0, 0.5, 0.0), 0.5, 0.000001), "4px vel * 0.5")
+  v_fast: F32 = verglas.verglas_velocity_factor_weight(8.0, 0.8, 0.0)
+  v_chg: F32 = verglas.verglas_velocity_factor_weight(8.0, 0.8, 1.0)
+  t.assert(v_fast > v_chg and v_chg > 0.0, "shading change damps velocity weight")
+  t.assert(approx_eq(verglas.verglas_velocity_factor_weight(nan_f32, 0.5, 0.0), 0.0, 0.000001), "vel factor NaN safe")
+
+  # Disocclusion accumulation floor
+  t.assert(approx_eq(verglas.verglas_disocclusion_accum(0.01, 0.15, 0.90), 0.90, 0.000001), "stable keeps base")
+  d_edge: F32 = verglas.verglas_disocclusion_accum(0.075, 0.15, 0.90)
+  t.assert(d_edge > 0.15 and d_edge < 0.90, "partial edge blends toward floor")
+  t.assert(approx_eq(verglas.verglas_disocclusion_accum(0.11, 0.15, 0.90), 0.15, 0.000001), "mid disocc hits floor")
+  t.assert(approx_eq(verglas.verglas_disocclusion_accum(0.20, 0.15, 0.90), 0.0, 0.000001), "severe disocc drops to 0")
+  t.assert(approx_eq(verglas.verglas_disocclusion_accum(nan_f32, 0.15, 0.90), 0.0, 0.000001), "disocc NaN safe")
+
+  # Extended temporal push builder
+  pc_ex: verglas.VerglasPushConstants = verglas.verglas_build_temporal_push_ex(
+    1280, 720, 1920, 1080, 5, 0.8, 16.0, 2, 0.1, 200.0, 2.5, 1.25, 0.75, 0.20
+  )
+  t.assert_eq_u64(pc_ex.reset_history.to_u64, 2, "ex push preserves flags")
+  t.assert(approx_eq(pc_ex.pre_exposure, 2.5, 0.000001), "ex pre_exposure")
+  t.assert(approx_eq(pc_ex.prev_pre_exposure, 1.25, 0.000001), "ex prev_pre_exposure")
+  t.assert(approx_eq(pc_ex.velocity_factor, 0.75, 0.000001), "ex velocity_factor")
+  t.assert(approx_eq(pc_ex.min_disocc_accum, 0.20, 0.000001), "ex min_disocc_accum")
+end
+
+def test_temporal_hdr_energy_and_hue_preservation() -> Void
+  # Constant high-HDR warm surface must preserve exact brightness and RGB ratios
+  # across repeated temporal accumulation steps (no highlight darkening or blue tint shift).
+  hdr_samples = StaticArray[F32, 15].zero()
+  i: Usize = 0
+  while i < 5
+    hdr_samples[i * 3 + 0] = 6.0
+    hdr_samples[i * 3 + 1] = 3.0
+    hdr_samples[i * 3 + 2] = 0.5
+    i += 1
+  end
+
+  hr: F32 = 6.0
+  hg: F32 = 3.0
+  hb: F32 = 0.5
+  step: U32 = 0
+  while step < 12
+    res: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+      hr, hg, hb, &hdr_samples[0], 5, 1.5, 8.0, 8.0, 0.0, 0.0
+    )
+    hr = res.r
+    hg = res.g
+    hb = res.b
+    step += 1
+  end
+  t.assert(approx_eq(hr, 6.0, 0.001), "HDR R preserved over 12 frames")
+  t.assert(approx_eq(hg, 3.0, 0.001), "HDR G preserved over 12 frames")
+  t.assert(approx_eq(hb, 0.5, 0.001), "HDR B preserved over 12 frames")
+end

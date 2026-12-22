@@ -1,0 +1,6 @@
+name = "verglas"
+version = "0.1.0"
+entry = "src/verglas.hln"
+opt = 2
+nogc = true
+license = "Apache-2.0"

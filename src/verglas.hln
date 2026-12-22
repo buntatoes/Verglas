@@ -1,0 +1,1226 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# verglas: freestanding temporal upscaling, spatial sharpening, and
+# frame-generation core library with C ABI exports.
+
+priv const vg_abi_version_val: U32 = 1
+priv const vg_min_render_dim: U32 = 64
+priv const vg_base_jitter_phases: U32 = 8
+priv const vg_max_jitter_phases: U32 = 128
+priv const vg_rcas_lobe_limit: F32 = 0.1875
+
+@[repr(U32)]
+enum VerglasQuality
+  native_aa = 0
+  ultra_quality = 1
+  quality = 2
+  balanced = 3
+  performance = 4
+  ultra_performance = 5
+end
+
+@[repr(U32)]
+enum VerglasFrameGenState
+  disabled = 0
+  ready = 1
+  interpolated = 2
+  reset_on_cut = 3
+end
+
+@[repr(C)]
+struct VerglasExtent
+  width: U32
+  height: U32
+end
+
+@[repr(C)]
+struct VerglasVec2
+  x: F32
+  y: F32
+end
+
+@[repr(C)]
+struct VerglasVec3
+  x: F32
+  y: F32
+  z: F32
+end
+
+@[repr(C)]
+struct VerglasMat4
+  m: StaticArray[F32, 16]
+end
+
+@[repr(C)]
+struct VerglasReprojectResult
+  prev_uv_x: F32
+  prev_uv_y: F32
+  velocity_x: F32
+  velocity_y: F32
+  expected_prev_depth: F32
+  valid: U32
+end
+
+@[repr(C)]
+struct VerglasFrameGenContext
+  state: VerglasFrameGenState
+  frame_index: U32
+  prev_avg_luma: F32
+  prev_motion_energy: F32
+  cut_threshold_luma: F32
+  cut_threshold_motion: F32
+  confidence: F32
+  warmup_frames: U32
+  interpolated_count: U32
+  cut_count: U32
+  pacing_interval_ms: F32
+  enabled: U32
+end
+
+@[repr(C)]
+struct VerglasColorClampResult
+  r: F32
+  g: F32
+  b: F32
+  blend_weight: F32
+  disoccluded: U32
+end
+
+@[repr(C)]
+struct VerglasPushConstants
+  render_width: U32
+  render_height: U32
+  output_width: U32
+  output_height: U32
+  jitter_x: F32
+  jitter_y: F32
+  prev_jitter_x: F32
+  prev_jitter_y: F32
+  rcas_attenuation: F32
+  delta_time_ms: F32
+  reset_history: U32
+  frame_index: U32
+  motion_scale_x: F32
+  motion_scale_y: F32
+  near_plane: F32
+  far_plane: F32
+  pre_exposure: F32
+  prev_pre_exposure: F32
+  velocity_factor: F32
+  min_disocc_accum: F32
+end
+
+@[repr(C)]
+struct VerglasSpatialPush
+  render_width: U32
+  render_height: U32
+  output_width: U32
+  output_height: U32
+  uv_max_x: F32
+  uv_max_y: F32
+  lobe_strength: F32
+  hdr_scale: F32
+end
+
+@[repr(C)]
+struct VerglasRcasPush
+  output_width: U32
+  output_height: U32
+  inv_output_width: F32
+  inv_output_height: F32
+  sharpness_norm: F32
+  peak_limit: F32
+  noise_floor: F32
+  pad0: F32
+end
+
+@[repr(C)]
+struct VerglasFrameGenPush
+  output_width: U32
+  output_height: U32
+  inv_output_width: F32
+  inv_output_height: F32
+  motion_scale_x: F32
+  motion_scale_y: F32
+  interp_t: F32
+  near_plane: F32
+  far_plane: F32
+  global_confidence: F32
+  flags: U32
+  pad0: U32
+end
+
+@[repr(C)]
+struct VerglasLumaPrepPush
+  src_width: U32
+  src_height: U32
+  dst_width: U32
+  dst_height: U32
+  motion_scale_x: F32
+  motion_scale_y: F32
+  level: U32
+  exposure_bias: F32
+end
+
+static_assert(sizeof[VerglasExtent]() == 8, "VerglasExtent 8 bytes")
+static_assert(sizeof[VerglasMat4]() == 64, "VerglasMat4 64 bytes")
+static_assert(sizeof[VerglasPushConstants]() == 80, "VerglasPushConstants 80 bytes")
+static_assert(sizeof[VerglasSpatialPush]() == 32, "VerglasSpatialPush 32 bytes")
+static_assert(sizeof[VerglasRcasPush]() == 32, "VerglasRcasPush 32 bytes")
+static_assert(sizeof[VerglasFrameGenPush]() == 48, "VerglasFrameGenPush 48 bytes")
+static_assert(sizeof[VerglasLumaPrepPush]() == 32, "VerglasLumaPrepPush 32 bytes")
+
+# ---------------------------------------------------------------------------
+# Pure IEEE-754 math helpers (no libm dependency for freestanding targets)
+# ---------------------------------------------------------------------------
+
+priv @[nogc]
+def vg_abs_f32(x: F32) -> F32
+  u: U32 = bitcast[U32](x) & 0x7FFFFFFF.to_u32
+  bitcast[F32](u)
+end
+
+priv @[nogc]
+def vg_min_f32(a: F32, b: F32) -> F32
+  if a < b
+    return a
+  end
+  b
+end
+
+priv @[nogc]
+def vg_max_f32(a: F32, b: F32) -> F32
+  if a > b
+    return a
+  end
+  b
+end
+
+priv @[nogc]
+def vg_clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+priv @[nogc]
+def vg_lerp_f32(a: F32, b: F32, t: F32) -> F32
+  a + (b - a) * t
+end
+
+priv @[nogc]
+def vg_isfinite_f32(x: F32) -> Bool
+  (bitcast[U32](x) & 0x7F800000.to_u32) != 0x7F800000.to_u32
+end
+
+priv @[nogc]
+def vg_floor_f64(x: F64) -> F64
+  if x >= 4503599627370496.0 or x <= -4503599627370496.0
+    return x
+  end
+  i: I64 = x.to_i64
+  f: F64 = i.to_f64
+  if f > x
+    return f - 1.0
+  end
+  f
+end
+
+priv @[nogc]
+def vg_sqrt_f32(x: F32) -> F32
+  if !vg_isfinite_f32(x)
+    if x > 0.0
+      return x
+    end
+    return bitcast[F32](0x7FC00000.to_u32)
+  end
+  if x == 0.0
+    return 0.0
+  end
+  if x < 0.0
+    return bitcast[F32](0x7FC00000.to_u32)
+  end
+  xd: F64 = x.to_f64
+  bits: U64 = bitcast[U64](xd)
+  init_bits: U64 = (bits >> 1) + 0x1FF8000000000000.to_u64
+  g: F64 = bitcast[F64](init_bits)
+  g = 0.5 * (g + xd / g)
+  g = 0.5 * (g + xd / g)
+  g = 0.5 * (g + xd / g)
+  g = 0.5 * (g + xd / g)
+  g.to_f32
+end
+
+priv @[nogc]
+def vg_log2_f32(x: F32) -> F32
+  if x <= 0.0 or !vg_isfinite_f32(x)
+    if x == 0.0
+      return bitcast[F32](0xFF800000.to_u32)
+    end
+    if x > 0.0
+      return x
+    end
+    return bitcast[F32](0x7FC00000.to_u32)
+  end
+  xd: F64 = x.to_f64
+  bits: U64 = bitcast[U64](xd)
+  exp: I64 = ((bits >> 52) & 0x7FF.to_u64).to_i64 - 1023
+  mant_bits: U64 = (bits & 0x000FFFFFFFFFFFFF.to_u64) | 0x3FF0000000000000.to_u64
+  m: F64 = bitcast[F64](mant_bits)
+  if m > 1.41421356237309504880
+    m = m * 0.5
+    exp = exp + 1
+  end
+  u: F64 = (m - 1.0) / (m + 1.0)
+  u2: F64 = u * u
+  poly: F64 = 1.0 / 13.0
+  poly = 1.0 / 11.0 + u2 * poly
+  poly = 1.0 / 9.0 + u2 * poly
+  poly = 1.0 / 7.0 + u2 * poly
+  poly = 1.0 / 5.0 + u2 * poly
+  poly = 1.0 / 3.0 + u2 * poly
+  poly = 1.0 + u2 * poly
+  ln_m: F64 = 2.0 * u * poly
+  (exp.to_f64 + ln_m * 1.44269504088896340736).to_f32
+end
+
+priv @[nogc]
+def vg_exp2_f32(x: F32) -> F32
+  if !vg_isfinite_f32(x)
+    if x > 0.0
+      return x
+    end
+    if x < 0.0
+      return 0.0
+    end
+    return x
+  end
+  if x <= -127.0
+    return 0.0
+  end
+  if x >= 128.0
+    return bitcast[F32](0x7F800000.to_u32)
+  end
+  xd: F64 = x.to_f64
+  k: F64 = vg_floor_f64(xd + 0.5)
+  f: F64 = xd - k
+  t: F64 = f * 0.69314718055994530942
+  p: F64 = 1.0 / 362880.0
+  p = 1.0 / 40320.0 + t * p
+  p = 1.0 / 5040.0 + t * p
+  p = 1.0 / 720.0 + t * p
+  p = 1.0 / 120.0 + t * p
+  p = 1.0 / 24.0 + t * p
+  p = 1.0 / 6.0 + t * p
+  p = 0.5 + t * p
+  p = 1.0 + t * p
+  p = 1.0 + t * p
+  ki: I64 = k.to_i64 + 1023
+  scale: F64 = bitcast[F64](ki.to_u64 << 52)
+  (p * scale).to_f32
+end
+
+priv @[nogc]
+def vg_clamp_even_dim(scaled: F64, max_dim: U32) -> U32
+  even_max: U32 = max_dim & 0xFFFFFFFE.to_u32
+  rounded: I64 = (scaled + 0.5).to_i64
+  if rounded <= vg_min_render_dim.to_i64
+    return vg_min_render_dim
+  end
+  even: I64 = ((rounded + 1) / 2) * 2
+  res: U32 = even.to_u32
+  if res < vg_min_render_dim
+    return vg_min_render_dim
+  end
+  if even_max >= vg_min_render_dim and res > even_max
+    return even_max
+  end
+  res
+end
+
+priv @[nogc]
+def vg_safe_div_or_zero(num: F32, den: F32) -> F32
+  if den == 0.0
+    return 0.0
+  end
+  v: F32 = num / den
+  if !vg_isfinite_f32(v)
+    return 0.0
+  end
+  v
+end
+
+# ---------------------------------------------------------------------------
+# ABI & quality preset scaling
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def verglas_abi_version() -> U32
+  vg_abi_version_val
+end
+
+@[nogc]
+@[export]
+def verglas_quality_scale_factor(quality: U32) -> F32
+  match quality
+  when 0
+    1.0
+  when 1
+    1.3
+  when 2
+    1.5
+  when 3
+    1.7
+  when 4
+    2.0
+  when 5
+    3.0
+  else
+    1.0
+  end
+end
+
+@[nogc]
+@[export]
+def verglas_scaled_extent(out_w: U32, out_h: U32, quality: U32) -> VerglasExtent
+  factor: F64 = verglas_quality_scale_factor(quality).to_f64
+  rw: U32 = vg_clamp_even_dim(out_w.to_f64 / factor, out_w)
+  rh: U32 = vg_clamp_even_dim(out_h.to_f64 / factor, out_h)
+  VerglasExtent { width: rw, height: rh }
+end
+
+# ---------------------------------------------------------------------------
+# Halton(2, 3) camera jitter sequence & projection matrix offset
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def verglas_halton(index: U32, base: U32) -> F32
+  if base < 2
+    return 0.0
+  end
+  f: F64 = 1.0
+  r: F64 = 0.0
+  i: U32 = index
+  b: U32 = base
+  bf: F64 = b.to_f64
+  while i > 0
+    f = f / bf
+    r = r + f * (i % b).to_f64
+    i = i / b
+  end
+  r.to_f32
+end
+
+@[nogc]
+@[export]
+def verglas_jitter_phase_count(render_w: U32, out_w: U32) -> U32
+  if render_w == 0 or out_w == 0
+    return vg_base_jitter_phases
+  end
+  ratio: F64 = out_w.to_f64 / render_w.to_f64
+  if ratio < 1.0
+    ratio = 1.0
+  end
+  raw: F64 = vg_base_jitter_phases.to_f64 * ratio * ratio
+  phases: I64 = (raw + 0.5).to_i64
+  if phases < vg_base_jitter_phases.to_i64
+    return vg_base_jitter_phases
+  end
+  if phases > vg_max_jitter_phases.to_i64
+    return vg_max_jitter_phases
+  end
+  phases.to_u32
+end
+
+@[nogc]
+@[export]
+def verglas_jitter_offset_scaled(
+  frame_idx: U32,
+  render_w: U32,
+  render_h: U32,
+  out_w: U32,
+  out_h: U32,
+  out_jx: Ptr[F32]?,
+  out_jy: Ptr[F32]?
+) -> U32
+  rw_ratio: F64 = 1.0
+  if render_w > 0 and out_w > 0
+    rw_ratio = out_w.to_f64 / render_w.to_f64
+  end
+  rh_ratio: F64 = 1.0
+  if render_h > 0 and out_h > 0
+    rh_ratio = out_h.to_f64 / render_h.to_f64
+  end
+  eff_out_w: U32 = out_h
+  eff_ren_w: U32 = render_h
+  if rw_ratio >= rh_ratio
+    eff_out_w = out_w
+    eff_ren_w = render_w
+  end
+  phases: U32 = verglas_jitter_phase_count(eff_ren_w, eff_out_w)
+  sample_idx: U32 = (frame_idx % phases) + 1
+  jx: F32 = verglas_halton(sample_idx, 2) - 0.5
+  jy: F32 = verglas_halton(sample_idx, 3) - 0.5
+  if out_jx != nil
+    out_jx[0] = jx
+  end
+  if out_jy != nil
+    out_jy[0] = jy
+  end
+  phases
+end
+
+@[nogc]
+@[export]
+def verglas_jitter_offset(
+  frame_idx: U32,
+  render_w: U32,
+  render_h: U32,
+  out_jx: Ptr[F32]?,
+  out_jy: Ptr[F32]?
+) -> U32
+  verglas_jitter_offset_scaled(frame_idx, render_w, render_h, render_w, render_h, out_jx, out_jy)
+end
+
+@[nogc]
+@[export]
+def verglas_jitter_ndc(
+  frame_idx: U32,
+  render_w: U32,
+  render_h: U32,
+  out_w: U32,
+  out_h: U32
+) -> VerglasVec2
+  jx: F32 = 0.0
+  jy: F32 = 0.0
+  _ = verglas_jitter_offset_scaled(frame_idx, render_w, render_h, out_w, out_h, &jx, &jy)
+  if render_w == 0 or render_h == 0
+    return VerglasVec2 { x: 0.0, y: 0.0 }
+  end
+  VerglasVec2 {
+    x: jx * (2.0 / render_w.to_f32),
+    y: jy * (2.0 / render_h.to_f32)
+  }
+end
+
+@[nogc]
+@[export]
+def verglas_apply_jitter_mat4_ndc(proj: Ptr[VerglasMat4]?, jx_ndc: F32, jy_ndc: F32) -> Void
+  if proj == nil
+    return
+  end
+  if !vg_isfinite_f32(jx_ndc) or !vg_isfinite_f32(jy_ndc)
+    return
+  end
+  # Column-major premultiplication by clip-space translation T(jx_ndc, jy_ndc, 0):
+  # row 0 += jx_ndc * row 3, row 1 += jy_ndc * row 3.
+  # Works identically for RH/LH perspective, reversed-Z, and orthographic projections.
+  col: Usize = 0
+  while col < 4
+    base: Usize = col * 4
+    w: F32 = proj[0].m[base + 3]
+    proj[0].m[base + 0] = proj[0].m[base + 0] + jx_ndc * w
+    proj[0].m[base + 1] = proj[0].m[base + 1] + jy_ndc * w
+    col += 1
+  end
+end
+
+@[nogc]
+@[export]
+def verglas_apply_jitter_mat4(
+  proj: Ptr[VerglasMat4]?,
+  jitter_px_x: F32,
+  jitter_px_y: F32,
+  render_w: U32,
+  render_h: U32
+) -> Void
+  if proj == nil or render_w == 0 or render_h == 0
+    return
+  end
+  jx_ndc: F32 = jitter_px_x * (2.0 / render_w.to_f32)
+  jy_ndc: F32 = jitter_px_y * (2.0 / render_h.to_f32)
+  verglas_apply_jitter_mat4_ndc(proj, jx_ndc, jy_ndc)
+end
+
+# ---------------------------------------------------------------------------
+# RCAS attenuation math
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def verglas_rcas_sharpness_stop(sharpness_norm: F32) -> F32
+  if !vg_isfinite_f32(sharpness_norm)
+    return 0.0
+  end
+  s: F32 = vg_clamp_f32(sharpness_norm, 0.0, 1.0)
+  if s <= 0.0
+    return 0.0
+  end
+  # Smooth monotonic response from 0.0 at off up to 1.0 at full sharpness.
+  s * vg_exp2_f32(-(1.0 - s) * 2.0)
+end
+
+@[nogc]
+@[export]
+def verglas_rcas_stops_from_percent(percent: F32) -> F32
+  if !vg_isfinite_f32(percent)
+    return 0.0
+  end
+  verglas_rcas_sharpness_stop(percent * 0.01)
+end
+
+@[nogc]
+@[export]
+def verglas_rcas_peak_limit() -> F32
+  vg_rcas_lobe_limit
+end
+
+# ---------------------------------------------------------------------------
+# Depth linearization, motion-vector reprojection & YCoCg variance clamping
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def verglas_linearize_depth(
+  depth: F32,
+  near_plane: F32,
+  far_plane: F32,
+  reversed_z: U32
+) -> F32
+  if !vg_isfinite_f32(depth) or near_plane <= 0.0 or far_plane <= near_plane
+    return 0.0
+  end
+  d: F32 = vg_clamp_f32(depth, 0.0, 1.0)
+  z: F32 = d
+  if reversed_z != 0
+    z = 1.0 - d
+  end
+  denom: F32 = near_plane + (1.0 - z) * (far_plane - near_plane)
+  if denom <= 0.000001
+    return far_plane
+  end
+  (near_plane * far_plane) / denom
+end
+
+@[nogc]
+@[export]
+def verglas_depth_delta_confidence(
+  curr_lin_depth: F32,
+  prev_lin_depth: F32,
+  threshold_rel: F32
+) -> F32
+  if !vg_isfinite_f32(curr_lin_depth) or !vg_isfinite_f32(prev_lin_depth)
+    return 0.0
+  end
+  if curr_lin_depth <= 0.0 or prev_lin_depth <= 0.0
+    return 0.0
+  end
+  thresh: F32 = vg_max_f32(threshold_rel, 0.0001)
+  denom: F32 = vg_max_f32(vg_max_f32(curr_lin_depth, prev_lin_depth), 0.01)
+  rel: F32 = vg_abs_f32(curr_lin_depth - prev_lin_depth) / denom
+  if rel <= thresh
+    return 1.0
+  end
+  if rel >= thresh * 3.0
+    return 0.0
+  end
+  1.0 - (rel - thresh) / (thresh * 2.0)
+end
+
+@[nogc]
+@[export]
+def verglas_reproject_uv(
+  uv_x: F32,
+  uv_y: F32,
+  vel_x: F32,
+  vel_y: F32,
+  motion_scale_x: F32,
+  motion_scale_y: F32,
+  curr_depth: F32,
+  prev_depth: F32
+) -> VerglasReprojectResult
+  dx: F32 = vel_x * motion_scale_x
+  dy: F32 = vel_y * motion_scale_y
+  px: F32 = uv_x + dx
+  py: F32 = uv_y + dy
+  in_bounds: Bool = px >= 0.0 and px <= 1.0 and py >= 0.0 and py <= 1.0
+  finite_ok: Bool = vg_isfinite_f32(px) and vg_isfinite_f32(py) and vg_isfinite_f32(curr_depth) and vg_isfinite_f32(prev_depth)
+  valid: U32 = 0
+  if in_bounds and finite_ok
+    valid = 1
+  end
+  VerglasReprojectResult {
+    prev_uv_x: px,
+    prev_uv_y: py,
+    velocity_x: dx,
+    velocity_y: dy,
+    expected_prev_depth: prev_depth,
+    valid: valid
+  }
+end
+
+priv @[nogc]
+def vg_mul_mat4_vec4(mat: Ptr[VerglasMat4], x: F32, y: F32, z: F32, w: F32, out: Ptr[F32]) -> Void
+  row: Usize = 0
+  while row < 4
+    out[row] = mat[0].m[row] * x + mat[0].m[4 + row] * y + mat[0].m[8 + row] * z + mat[0].m[12 + row] * w
+    row += 1
+  end
+end
+
+@[nogc]
+@[export]
+def verglas_unproject_reproject(
+  uv_x: F32,
+  uv_y: F32,
+  depth: F32,
+  inv_curr_vp: Ptr[VerglasMat4]?,
+  prev_vp: Ptr[VerglasMat4]?
+) -> VerglasReprojectResult
+  if inv_curr_vp == nil or prev_vp == nil
+    return VerglasReprojectResult {
+      prev_uv_x: uv_x, prev_uv_y: uv_y, velocity_x: 0.0, velocity_y: 0.0,
+      expected_prev_depth: depth, valid: 0
+    }
+  end
+  ndc_x: F32 = uv_x * 2.0 - 1.0
+  ndc_y: F32 = uv_y * 2.0 - 1.0
+  world = StaticArray[F32, 4].zero()
+  prev_clip = StaticArray[F32, 4].zero()
+  vg_mul_mat4_vec4(inv_curr_vp, ndc_x, ndc_y, depth, 1.0, &world[0])
+  if vg_abs_f32(world[3]) <= 0.0000001
+    return VerglasReprojectResult {
+      prev_uv_x: uv_x, prev_uv_y: uv_y, velocity_x: 0.0, velocity_y: 0.0,
+      expected_prev_depth: depth, valid: 0
+    }
+  end
+  inv_w: F32 = 1.0 / world[3]
+  wx: F32 = world[0] * inv_w
+  wy: F32 = world[1] * inv_w
+  wz: F32 = world[2] * inv_w
+  vg_mul_mat4_vec4(prev_vp, wx, wy, wz, 1.0, &prev_clip[0])
+  if vg_abs_f32(prev_clip[3]) <= 0.0000001
+    return VerglasReprojectResult {
+      prev_uv_x: uv_x, prev_uv_y: uv_y, velocity_x: 0.0, velocity_y: 0.0,
+      expected_prev_depth: depth, valid: 0
+    }
+  end
+  p_inv_w: F32 = 1.0 / prev_clip[3]
+  p_uv_x: F32 = prev_clip[0] * p_inv_w * 0.5 + 0.5
+  p_uv_y: F32 = prev_clip[1] * p_inv_w * 0.5 + 0.5
+  p_depth: F32 = prev_clip[2] * p_inv_w
+  in_bounds: Bool = p_uv_x >= 0.0 and p_uv_x <= 1.0 and p_uv_y >= 0.0 and p_uv_y <= 1.0 and p_depth >= 0.0 and p_depth <= 1.0
+  finite_ok: Bool = vg_isfinite_f32(p_uv_x) and vg_isfinite_f32(p_uv_y) and vg_isfinite_f32(p_depth)
+  valid: U32 = 0
+  if in_bounds and finite_ok
+    valid = 1
+  end
+  VerglasReprojectResult {
+    prev_uv_x: p_uv_x,
+    prev_uv_y: p_uv_y,
+    velocity_x: p_uv_x - uv_x,
+    velocity_y: p_uv_y - uv_y,
+    expected_prev_depth: p_depth,
+    valid: valid
+  }
+end
+
+@[nogc]
+@[export]
+def verglas_rgb_to_ycocg(r: F32, g: F32, b: F32) -> VerglasVec3
+  y: F32 = 0.25 * r + 0.5 * g + 0.25 * b
+  co: F32 = 0.5 * r - 0.5 * b
+  cg: F32 = -0.25 * r + 0.5 * g - 0.25 * b
+  VerglasVec3 { x: y, y: co, z: cg }
+end
+
+@[nogc]
+@[export]
+def verglas_ycocg_to_rgb(y: F32, co: F32, cg: F32) -> VerglasVec3
+  t: F32 = y - cg
+  VerglasVec3 { x: t + co, y: y + cg, z: t - co }
+end
+
+priv @[nogc]
+def vg_axis_ratio(abs_delta: F32, ext: F32) -> F32
+  if ext > 0.000001
+    return abs_delta / ext
+  end
+  if abs_delta > 0.000001
+    return 1000000.0
+  end
+  0.0
+end
+
+priv @[nogc]
+def vg_clip_aabb_ray(
+  center_x: F32, center_y: F32, center_z: F32,
+  ext_x: F32, ext_y: F32, ext_z: F32,
+  hist_x: F32, hist_y: F32, hist_z: F32
+) -> VerglasVec3
+  vx: F32 = hist_x - center_x
+  vy: F32 = hist_y - center_y
+  vz: F32 = hist_z - center_z
+  rx: F32 = vg_axis_ratio(vg_abs_f32(vx), ext_x)
+  ry: F32 = vg_axis_ratio(vg_abs_f32(vy), ext_y)
+  rz: F32 = vg_axis_ratio(vg_abs_f32(vz), ext_z)
+  max_unit: F32 = vg_max_f32(rx, vg_max_f32(ry, rz))
+  if max_unit > 1.0
+    inv_u: F32 = 1.0 / max_unit
+    return VerglasVec3 {
+      x: center_x + vx * inv_u,
+      y: center_y + vy * inv_u,
+      z: center_z + vz * inv_u
+    }
+  end
+  VerglasVec3 { x: hist_x, y: hist_y, z: hist_z }
+end
+
+# curr_samples packs RGB triplets (length >= sample_count * 3), with sample 0
+# as the unjittered current pixel center.
+@[nogc]
+@[export]
+def verglas_temporal_clamp_ycocg(
+  hist_r: F32,
+  hist_g: F32,
+  hist_b: F32,
+  curr_samples: Ptr[F32]?,
+  sample_count: U32,
+  gamma: F32,
+  curr_lin_depth: F32,
+  prev_lin_depth: F32,
+  reactive: F32,
+  lock_val: F32
+) -> VerglasColorClampResult
+  if curr_samples == nil or sample_count == 0
+    return VerglasColorClampResult { r: hist_r, g: hist_g, b: hist_b, blend_weight: 0.0, disoccluded: 0 }
+  end
+  curr_r: F32 = curr_samples[0]
+  curr_g: F32 = curr_samples[1]
+  curr_b: F32 = curr_samples[2]
+
+  m1_x: F32 = 0.0
+  m1_y: F32 = 0.0
+  m1_z: F32 = 0.0
+  m2_x: F32 = 0.0
+  m2_y: F32 = 0.0
+  m2_z: F32 = 0.0
+
+  i: U32 = 0
+  while i < sample_count
+    off: Usize = (i * 3).to_usize
+    c: VerglasVec3 = verglas_rgb_to_ycocg(curr_samples[off], curr_samples[off + 1], curr_samples[off + 2])
+    m1_x = m1_x + c.x
+    m1_y = m1_y + c.y
+    m1_z = m1_z + c.z
+    m2_x = m2_x + c.x * c.x
+    m2_y = m2_y + c.y * c.y
+    m2_z = m2_z + c.z * c.z
+    i += 1
+  end
+
+  inv_n: F32 = 1.0 / sample_count.to_f32
+  mu_x: F32 = m1_x * inv_n
+  mu_y: F32 = m1_y * inv_n
+  mu_z: F32 = m1_z * inv_n
+  var_x: F32 = vg_max_f32(m2_x * inv_n - mu_x * mu_x, 0.0)
+  var_y: F32 = vg_max_f32(m2_y * inv_n - mu_y * mu_y, 0.0)
+  var_z: F32 = vg_max_f32(m2_z * inv_n - mu_z * mu_z, 0.0)
+  g_clamped: F32 = vg_max_f32(gamma, 0.25)
+  ext_x: F32 = g_clamped * vg_sqrt_f32(var_x)
+  ext_y: F32 = g_clamped * vg_sqrt_f32(var_y)
+  ext_z: F32 = g_clamped * vg_sqrt_f32(var_z)
+
+  hist_yc: VerglasVec3 = verglas_rgb_to_ycocg(hist_r, hist_g, hist_b)
+  clipped: VerglasVec3 = vg_clip_aabb_ray(mu_x, mu_y, mu_z, ext_x, ext_y, ext_z, hist_yc.x, hist_yc.y, hist_yc.z)
+  clipped_rgb: VerglasVec3 = verglas_ycocg_to_rgb(clipped.x, clipped.y, clipped.z)
+
+  depth_conf: F32 = verglas_depth_delta_confidence(curr_lin_depth, prev_lin_depth, 0.05)
+  disoccluded: U32 = 0
+  if depth_conf <= 0.15
+    disoccluded = 1
+  end
+  react_c: F32 = vg_clamp_f32(reactive, 0.0, 1.0)
+  lock_c: F32 = vg_clamp_f32(lock_val, 0.0, 1.0)
+
+  # Base history weight 0.90 lowered by reactive mask and disocclusion, raised by lock stability.
+  hist_weight: F32 = 0.90 * depth_conf * (1.0 - react_c * 0.92)
+  hist_weight = vg_clamp_f32(hist_weight + lock_c * 0.06 * depth_conf * (1.0 - react_c), 0.0, 0.95)
+  if disoccluded != 0
+    hist_weight = 0.0
+  end
+  curr_weight: F32 = 1.0 - hist_weight
+
+  out_r: F32 = vg_max_f32(vg_lerp_f32(clipped_rgb.x, curr_r, curr_weight), 0.0)
+  out_g: F32 = vg_max_f32(vg_lerp_f32(clipped_rgb.y, curr_g, curr_weight), 0.0)
+  out_b: F32 = vg_max_f32(vg_lerp_f32(clipped_rgb.z, curr_b, curr_weight), 0.0)
+
+  VerglasColorClampResult {
+    r: out_r,
+    g: out_g,
+    b: out_b,
+    blend_weight: curr_weight,
+    disoccluded: disoccluded
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Frame-generation pacing & optical-flow confidence state machine
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def verglas_detect_scene_cut(
+  prev_luma: F32,
+  curr_luma: F32,
+  motion_energy: F32,
+  luma_thresh: F32,
+  motion_thresh: F32
+) -> U32
+  if !vg_isfinite_f32(prev_luma) or !vg_isfinite_f32(curr_luma) or !vg_isfinite_f32(motion_energy)
+    return 1
+  end
+  lt: F32 = vg_max_f32(luma_thresh, 0.05)
+  mt: F32 = vg_max_f32(motion_thresh, 0.05)
+  delta: F32 = vg_abs_f32(curr_luma - prev_luma)
+  denom: F32 = vg_max_f32(vg_max_f32(prev_luma, curr_luma), 0.05)
+  if (delta / denom) > lt and delta > 0.08
+    return 1
+  end
+  if motion_energy > mt
+    return 1
+  end
+  0
+end
+
+@[nogc]
+@[export]
+def verglas_fg_init(
+  ctx: Ptr[VerglasFrameGenContext]?,
+  enabled: U32,
+  cut_luma_thresh: F32,
+  cut_motion_thresh: F32
+) -> Void
+  if ctx == nil
+    return
+  end
+  lt: F32 = 0.45
+  if vg_isfinite_f32(cut_luma_thresh) and cut_luma_thresh > 0.0
+    lt = cut_luma_thresh
+  end
+  mt: F32 = 0.35
+  if vg_isfinite_f32(cut_motion_thresh) and cut_motion_thresh > 0.0
+    mt = cut_motion_thresh
+  end
+  init_state: VerglasFrameGenState = VerglasFrameGenState.disabled
+  init_en: U32 = 0
+  if enabled != 0
+    init_state = VerglasFrameGenState.ready
+    init_en = 1
+  end
+  ctx[0] = VerglasFrameGenContext {
+    state: init_state,
+    frame_index: 0,
+    prev_avg_luma: 0.0,
+    prev_motion_energy: 0.0,
+    cut_threshold_luma: lt,
+    cut_threshold_motion: mt,
+    confidence: 0.0,
+    warmup_frames: 1,
+    interpolated_count: 0,
+    cut_count: 0,
+    pacing_interval_ms: 16.6667,
+    enabled: init_en
+  }
+end
+
+@[nogc]
+@[export]
+def verglas_fg_set_enabled(ctx: Ptr[VerglasFrameGenContext]?, enabled: U32) -> Void
+  if ctx == nil
+    return
+  end
+  en_u32: U32 = 0
+  if enabled != 0
+    en_u32 = 1
+  end
+  ctx[0].enabled = en_u32
+  if ctx[0].enabled == 0
+    ctx[0].state = VerglasFrameGenState.disabled
+    ctx[0].confidence = 0.0
+  else
+    ctx[0].state = VerglasFrameGenState.ready
+    ctx[0].warmup_frames = 1
+  end
+end
+
+@[nogc]
+@[export]
+def verglas_fg_force_reset(ctx: Ptr[VerglasFrameGenContext]?) -> Void
+  if ctx == nil
+    return
+  end
+  if ctx[0].enabled == 0
+    ctx[0].state = VerglasFrameGenState.disabled
+    return
+  end
+  ctx[0].state = VerglasFrameGenState.reset_on_cut
+  ctx[0].warmup_frames = 1
+  ctx[0].confidence = 0.0
+  ctx[0].cut_count = ctx[0].cut_count + 1
+end
+
+@[nogc]
+@[export]
+def verglas_fg_step(
+  ctx: Ptr[VerglasFrameGenContext]?,
+  curr_avg_luma: F32,
+  motion_energy: F32,
+  base_frame_time_ms: F32,
+  optical_flow_confidence: F32
+) -> VerglasFrameGenState
+  if ctx == nil
+    return VerglasFrameGenState.disabled
+  end
+  safe_dt: F32 = 16.6667
+  if vg_isfinite_f32(base_frame_time_ms) and base_frame_time_ms > 0.0
+    safe_dt = base_frame_time_ms
+  end
+  if ctx[0].enabled == 0
+    ctx[0].state = VerglasFrameGenState.disabled
+    ctx[0].confidence = 0.0
+    ctx[0].pacing_interval_ms = safe_dt
+    return VerglasFrameGenState.disabled
+  end
+
+  first_frame: Bool = ctx[0].frame_index == 0
+  cut: U32 = 0
+  if !first_frame
+    cut = verglas_detect_scene_cut(
+      ctx[0].prev_avg_luma,
+      curr_avg_luma,
+      motion_energy,
+      ctx[0].cut_threshold_luma,
+      ctx[0].cut_threshold_motion
+    )
+  end
+
+  ctx[0].frame_index = ctx[0].frame_index + 1
+  safe_luma: F32 = 0.0
+  if vg_isfinite_f32(curr_avg_luma)
+    safe_luma = vg_max_f32(curr_avg_luma, 0.0)
+  end
+  safe_motion: F32 = 0.0
+  if vg_isfinite_f32(motion_energy)
+    safe_motion = vg_max_f32(motion_energy, 0.0)
+  end
+  ctx[0].prev_avg_luma = safe_luma
+  ctx[0].prev_motion_energy = safe_motion
+
+  if cut != 0 or !vg_isfinite_f32(optical_flow_confidence)
+    ctx[0].state = VerglasFrameGenState.reset_on_cut
+    ctx[0].warmup_frames = 1
+    ctx[0].confidence = 0.0
+    ctx[0].cut_count = ctx[0].cut_count + 1
+    ctx[0].pacing_interval_ms = safe_dt
+    return VerglasFrameGenState.reset_on_cut
+  end
+
+  if ctx[0].warmup_frames > 0
+    ctx[0].warmup_frames = ctx[0].warmup_frames - 1
+    ctx[0].state = VerglasFrameGenState.ready
+    ctx[0].confidence = vg_clamp_f32(optical_flow_confidence, 0.0, 1.0)
+    ctx[0].pacing_interval_ms = safe_dt
+    return VerglasFrameGenState.ready
+  end
+
+  conf: F32 = vg_clamp_f32(optical_flow_confidence, 0.0, 1.0)
+  ctx[0].confidence = conf
+  if conf < 0.25
+    ctx[0].state = VerglasFrameGenState.ready
+    ctx[0].pacing_interval_ms = safe_dt
+    return VerglasFrameGenState.ready
+  end
+
+  ctx[0].state = VerglasFrameGenState.interpolated
+  ctx[0].interpolated_count = ctx[0].interpolated_count + 1
+  ctx[0].pacing_interval_ms = safe_dt * 0.5
+  VerglasFrameGenState.interpolated
+end
+
+# ---------------------------------------------------------------------------
+# Temporal stability helpers (pre-exposure, Karis luma, velocity, disocclusion)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def verglas_pre_exposure_ratio(curr_pre_exp: F32, prev_pre_exp: F32) -> F32
+  c: F32 = 1.0
+  if vg_isfinite_f32(curr_pre_exp) and curr_pre_exp > 0.00001
+    c = curr_pre_exp
+  end
+  p: F32 = 1.0
+  if vg_isfinite_f32(prev_pre_exp) and prev_pre_exp > 0.00001
+    p = prev_pre_exp
+  end
+  vg_clamp_f32(c / p, 0.0625, 16.0)
+end
+
+@[nogc]
+@[export]
+def verglas_karis_weight(r: F32, g: F32, b: F32) -> F32
+  sr: F32 = 0.0
+  if vg_isfinite_f32(r) and r > 0.0
+    sr = r
+  end
+  sg: F32 = 0.0
+  if vg_isfinite_f32(g) and g > 0.0
+    sg = g
+  end
+  sb: F32 = 0.0
+  if vg_isfinite_f32(b) and b > 0.0
+    sb = b
+  end
+  lum: F32 = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
+  1.0 / (1.0 + lum)
+end
+
+@[nogc]
+@[export]
+def verglas_velocity_factor_weight(vel_px: F32, velocity_factor: F32, luma_diff_norm: F32) -> F32
+  if !vg_isfinite_f32(vel_px) or !vg_isfinite_f32(velocity_factor) or !vg_isfinite_f32(luma_diff_norm)
+    return 0.0
+  end
+  vf: F32 = vg_clamp_f32(velocity_factor, 0.0, 1.0)
+  mot: F32 = vg_clamp_f32(vg_abs_f32(vel_px) * 0.25, 0.0, 1.0)
+  ld: F32 = vg_clamp_f32(vg_abs_f32(luma_diff_norm), 0.0, 1.0)
+  vg_clamp_f32(mot * vf * (1.0 - ld * 0.5), 0.0, 1.0)
+end
+
+@[nogc]
+@[export]
+def verglas_disocclusion_accum(
+  rel_depth_delta: F32,
+  min_disocc_accum: F32,
+  base_hist_weight: F32
+) -> F32
+  if !vg_isfinite_f32(rel_depth_delta) or !vg_isfinite_f32(base_hist_weight)
+    return 0.0
+  end
+  d: F32 = vg_max_f32(rel_depth_delta, 0.0)
+  base_w: F32 = vg_clamp_f32(base_hist_weight, 0.0, 0.95)
+  floor_w: F32 = vg_clamp_f32(min_disocc_accum, 0.0, 0.5)
+  if d <= 0.04
+    return base_w
+  end
+  if d >= 0.16
+    return 0.0
+  end
+  if d >= 0.11
+    t_hi: F32 = (d - 0.11) / 0.05
+    return vg_lerp_f32(vg_min_f32(floor_w, base_w), 0.0, t_hi)
+  end
+  t_lo: F32 = (d - 0.04) / 0.07
+  vg_lerp_f32(base_w, vg_min_f32(floor_w, base_w), t_lo)
+end
+
+# ---------------------------------------------------------------------------
+# GPU push-constant builders
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def verglas_build_temporal_push_ex(
+  render_w: U32,
+  render_h: U32,
+  output_w: U32,
+  output_h: U32,
+  frame_idx: U32,
+  sharpness_norm: F32,
+  delta_time_ms: F32,
+  flags: U32,
+  near_plane: F32,
+  far_plane: F32,
+  pre_exposure: F32,
+  prev_pre_exposure: F32,
+  velocity_factor: F32,
+  min_disocc_accum: F32
+) -> VerglasPushConstants
+  jx: F32 = 0.0
+  jy: F32 = 0.0
+  pjx: F32 = 0.0
+  pjy: F32 = 0.0
+  _ = verglas_jitter_offset_scaled(frame_idx, render_w, render_h, output_w, output_h, &jx, &jy)
+  if frame_idx > 0
+    _ = verglas_jitter_offset_scaled(frame_idx - 1, render_w, render_h, output_w, output_h, &pjx, &pjy)
+  end
+  pe: F32 = 1.0
+  if vg_isfinite_f32(pre_exposure) and pre_exposure > 0.00001
+    pe = pre_exposure
+  end
+  ppe: F32 = 1.0
+  if vg_isfinite_f32(prev_pre_exposure) and prev_pre_exposure > 0.00001
+    ppe = prev_pre_exposure
+  end
+  vf: F32 = 0.5
+  if vg_isfinite_f32(velocity_factor)
+    vf = vg_clamp_f32(velocity_factor, 0.0, 1.0)
+  end
+  mda: F32 = 0.15
+  if vg_isfinite_f32(min_disocc_accum)
+    mda = vg_clamp_f32(min_disocc_accum, 0.0, 0.5)
+  end
+  VerglasPushConstants {
+    render_width: render_w,
+    render_height: render_h,
+    output_width: output_w,
+    output_height: output_h,
+    jitter_x: jx,
+    jitter_y: jy,
+    prev_jitter_x: pjx,
+    prev_jitter_y: pjy,
+    rcas_attenuation: verglas_rcas_sharpness_stop(sharpness_norm),
+    delta_time_ms: delta_time_ms,
+    reset_history: flags,
+    frame_index: frame_idx,
+    motion_scale_x: 1.0,
+    motion_scale_y: 1.0,
+    near_plane: near_plane,
+    far_plane: far_plane,
+    pre_exposure: pe,
+    prev_pre_exposure: ppe,
+    velocity_factor: vf,
+    min_disocc_accum: mda
+  }
+end
+
+@[nogc]
+@[export]
+def verglas_build_push_constants(
+  render_w: U32,
+  render_h: U32,
+  output_w: U32,
+  output_h: U32,
+  frame_idx: U32,
+  sharpness_norm: F32,
+  delta_time_ms: F32,
+  reset_history: U32,
+  near_plane: F32,
+  far_plane: F32
+) -> VerglasPushConstants
+  reset_u32: U32 = 0
+  if reset_history != 0
+    reset_u32 = 1
+  end
+  verglas_build_temporal_push_ex(
+    render_w, render_h, output_w, output_h, frame_idx, sharpness_norm,
+    delta_time_ms, reset_u32, near_plane, far_plane, 1.0, 1.0, 0.5, 0.15
+  )
+end

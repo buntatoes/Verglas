@@ -1,0 +1,11 @@
+build/
+*.o
+*.obj
+*.so
+*.so.*
+*.a
+*.lib
+*.dll
+*.dylib
+*.spv
+.hl_cache/
