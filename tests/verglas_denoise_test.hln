@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for src/verglas_denoise.hln covering push-constant
+# ABI size, descriptor bindings, roughness-to-history monotonicity, depth/normal
+# disocclusion rejection, volumetric camera-pan responsiveness, and NaN/Inf/HDR
+# sanitization guards.
+
+import "std/test" as t
+import "../src/verglas_denoise" as vdn
+
+def test_push_constant_abi_and_descriptors() -> Void
+  t.assert(sizeof[vdn.VerglasDenoisePush]() == 80, "VerglasDenoisePush must be 80 bytes")
+  t.assert(vdn.vdn_push_bytes() == 80, "vdn_push_bytes matches struct size")
+  t.assert(vdn.vdn_workgroup_size() == 8, "workgroup size matches shader local_size 8x8")
+  t.assert(vdn.vdn_descriptor_count() == 10, "descriptor count matches shader bindings 0..9")
+  t.assert(vdn.vdn_bind_curr_signal() == 0, "binding 0 curr_signal")
+  t.assert(vdn.vdn_bind_curr_depth() == 1, "binding 1 curr_depth")
+  t.assert(vdn.vdn_bind_prev_depth() == 2, "binding 2 prev_depth")
+  t.assert(vdn.vdn_bind_motion_vec() == 3, "binding 3 motion_vec")
+  t.assert(vdn.vdn_bind_normal_roughness() == 4, "binding 4 normal_roughness")
+  t.assert(vdn.vdn_bind_prev_normal_roughness() == 5, "binding 5 prev_normal_roughness")
+  t.assert(vdn.vdn_bind_history_signal() == 6, "binding 6 history_signal")
+  t.assert(vdn.vdn_bind_history_meta() == 7, "binding 7 history_meta")
+  t.assert(vdn.vdn_bind_out_signal() == 8, "binding 8 out_signal")
+  t.assert(vdn.vdn_bind_out_meta() == 9, "binding 9 out_meta")
+  t.assert(vdn.vdn_dispatch_groups(960) == 120, "960 / 8 = 120 groups")
+  t.assert(vdn.vdn_dispatch_groups(541) == 68, "541 rounds up to 68 groups")
+  t.assert(vdn.vdn_dispatch_groups(0) == 0, "0 dimension yields 0 groups")
+end
+
+def test_push_builders_and_flags() -> Void
+  sp = vdn.vdn_build_specular_push(
+    960, 540, 1920, 1080,
+    1.0.to_f32, 1.0.to_f32,
+    0.1.to_f32, 500.0.to_f32,
+    1.0.to_f32, 1.0.to_f32,
+    42, false, true, false, false
+  )
+  t.assert(sp.mode == vdn.vdn_mode_specular(), "specular push mode == 0")
+  t.assert(sp.flags == vdn.vdn_flag_reversed_z(), "reversed_z flag bit set")
+  t.assert(sp.signal_w == 960 and sp.full_w == 1920, "half-res and full-res dims preserved")
+  t.assert(sp.max_hist_weight > 0.85.to_f32, "specular max history weight allows smooth mirror accum")
+  t.assert(sp.normal_reject_pow >= 8.0.to_f32, "specular enables normal rejection")
+
+  vp = vdn.vdn_build_volumetric_push(
+    960, 540, 1920, 1080,
+    1.0.to_f32, 1.0.to_f32,
+    0.1.to_f32, 500.0.to_f32,
+    0.0.to_f32, -2.0.to_f32,
+    7, true, false, true, true
+  )
+  expected_flags = vdn.vdn_flag_reset_history() | vdn.vdn_flag_disable_perceptual() | vdn.vdn_flag_disable_spatial()
+  t.assert(vp.mode == vdn.vdn_mode_volumetric(), "volumetric push mode == 1")
+  t.assert(vp.flags == expected_flags, "volumetric flags packed cleanly")
+  t.assert(vp.pre_exposure == 1.0.to_f32 and vp.prev_pre_exposure == 1.0.to_f32, "non-positive exposure defaults to 1.0")
+  t.assert(vp.pan_reject_scale > sp.pan_reject_scale, "volumetric rejects pans more aggressively than specular")
+  t.assert(vp.depth_reject_rel <= sp.depth_reject_rel, "volumetric uses tight depth rejection")
+end
+
+def test_roughness_to_history_monotonicity() -> Void
+  cap = 0.92.to_f32
+  mirror = vdn.vdn_roughness_hist_cap(0.02.to_f32, cap)
+  glossy = vdn.vdn_roughness_hist_cap(0.30.to_f32, cap)
+  rough = vdn.vdn_roughness_hist_cap(0.65.to_f32, cap)
+  matte = vdn.vdn_roughness_hist_cap(0.95.to_f32, cap)
+
+  t.assert(mirror > 0.90.to_f32, "calm mirror roughness retains long history")
+  t.assert(rough < 0.55.to_f32, "rough glossy metal clips history tightly")
+  t.assert(mirror > glossy and glossy > rough and rough >= matte, "history cap decreases monotonically with roughness")
+
+  prev_w = mirror
+  step: U32 = 0
+  while step <= 100
+    r = step.to_f32 / 100.0.to_f32
+    cur = vdn.vdn_roughness_hist_cap(r, cap)
+    t.assert(vdn.vdn_is_finite(cur), "roughness cap is finite")
+    t.assert(cur >= 0.0.to_f32 and cur <= cap, "roughness cap stays within [0, max_cap]")
+    t.assert(cur <= prev_w + 0.00001.to_f32, "roughness cap is monotonically non-increasing")
+    prev_w = cur
+    step += 1
+  end
+
+  w_mirror = vdn.vdn_specular_hist_weight(0.02.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, cap)
+  w_rough = vdn.vdn_specular_hist_weight(0.65.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, cap)
+  t.assert(w_mirror > w_rough + 0.35.to_f32, "mirror specular weight exceeds rough metal weight")
+end
+
+def test_depth_and_normal_disocclusion_rejection() -> Void
+  # Standard Z linear depth check
+  near_lin = vdn.vdn_linearize_depth(0.0.to_f32, 0.1.to_f32, 100.0.to_f32, false)
+  far_lin = vdn.vdn_linearize_depth(1.0.to_f32, 0.1.to_f32, 100.0.to_f32, false)
+  t.assert(vdn.vdn_abs_f32(near_lin - 0.1.to_f32) < 0.001.to_f32, "standard Z near plane linearizes to near")
+  t.assert(vdn.vdn_abs_f32(far_lin - 100.0.to_f32) < 0.1.to_f32, "standard Z far plane linearizes to far")
+
+  # Reversed Z linear depth check
+  rev_near = vdn.vdn_linearize_depth(1.0.to_f32, 0.1.to_f32, 100.0.to_f32, true)
+  rev_far = vdn.vdn_linearize_depth(0.0.to_f32, 0.1.to_f32, 100.0.to_f32, true)
+  t.assert(vdn.vdn_abs_f32(rev_near - 0.1.to_f32) < 0.001.to_f32, "reversed Z near plane linearizes to near")
+  t.assert(vdn.vdn_abs_f32(rev_far - 100.0.to_f32) < 0.1.to_f32, "reversed Z far plane linearizes to far")
+
+  # Matched surface (zero disocclusion)
+  d_match = vdn.vdn_disocc_weight(
+    0.90.to_f32, 0.90.to_f32, 0.1.to_f32, 100.0.to_f32, false, 0.08.to_f32,
+    0.0.to_f32, 1.0.to_f32, 0.0.to_f32,
+    0.0.to_f32, 1.0.to_f32, 0.0.to_f32,
+    16.0.to_f32, 0.10.to_f32, 0.10.to_f32,
+    true, false
+  )
+  t.assert(d_match < 0.001.to_f32, "matched depth/normal/roughness yields zero disocclusion")
+  t.assert(not vdn.vdn_should_run_spatial(d_match, false), "spatial cleanup skipped when matched")
+
+  # Sharp depth step (moving prop / newly revealed background)
+  d_step = vdn.vdn_disocc_weight(
+    0.90.to_f32, 0.98.to_f32, 0.1.to_f32, 100.0.to_f32, false, 0.08.to_f32,
+    0.0.to_f32, 1.0.to_f32, 0.0.to_f32,
+    0.0.to_f32, 1.0.to_f32, 0.0.to_f32,
+    16.0.to_f32, 0.10.to_f32, 0.10.to_f32,
+    true, false
+  )
+  t.assert(d_step > 0.99.to_f32, "large depth step yields full disocclusion")
+  t.assert(vdn.vdn_should_run_spatial(d_step, false), "spatial cleanup runs when disocc > 0.25")
+  t.assert(not vdn.vdn_should_run_spatial(d_step, true), "disable_spatial flag suppresses cleanup")
+
+  # Reversed-Z depth step
+  d_step_rev = vdn.vdn_disocc_weight(
+    0.10.to_f32, 0.02.to_f32, 0.1.to_f32, 100.0.to_f32, true, 0.08.to_f32,
+    0.0.to_f32, 1.0.to_f32, 0.0.to_f32,
+    0.0.to_f32, 1.0.to_f32, 0.0.to_f32,
+    16.0.to_f32, 0.10.to_f32, 0.10.to_f32,
+    true, false
+  )
+  t.assert(d_step_rev > 0.99.to_f32, "reversed-Z depth step yields full disocclusion")
+
+  # Perpendicular normal rejection at same depth
+  d_norm = vdn.vdn_disocc_weight(
+    0.90.to_f32, 0.90.to_f32, 0.1.to_f32, 100.0.to_f32, false, 0.08.to_f32,
+    0.0.to_f32, 1.0.to_f32, 0.0.to_f32,
+    1.0.to_f32, 0.0.to_f32, 0.0.to_f32,
+    16.0.to_f32, 0.10.to_f32, 0.10.to_f32,
+    true, false
+  )
+  t.assert(d_norm > 0.99.to_f32, "orthogonal normal yields full disocclusion")
+
+  # Out-of-bounds and reset history always return full disocclusion
+  d_oob = vdn.vdn_disocc_weight(
+    0.90.to_f32, 0.90.to_f32, 0.1.to_f32, 100.0.to_f32, false, 0.08.to_f32,
+    0.0.to_f32, 1.0.to_f32, 0.0.to_f32,
+    0.0.to_f32, 1.0.to_f32, 0.0.to_f32,
+    16.0.to_f32, 0.10.to_f32, 0.10.to_f32,
+    false, false
+  )
+  d_rst = vdn.vdn_disocc_weight(
+    0.90.to_f32, 0.90.to_f32, 0.1.to_f32, 100.0.to_f32, false, 0.08.to_f32,
+    0.0.to_f32, 1.0.to_f32, 0.0.to_f32,
+    0.0.to_f32, 1.0.to_f32, 0.0.to_f32,
+    16.0.to_f32, 0.10.to_f32, 0.10.to_f32,
+    true, true
+  )
+  t.assert(d_oob == 1.0.to_f32 and d_rst == 1.0.to_f32, "oob and reset force full disocclusion")
+
+  # Full disocclusion zeroes specular history weight
+  t.assert(vdn.vdn_specular_hist_weight(0.02.to_f32, 1.0.to_f32, d_step, 0.0.to_f32, 1.0.to_f32, 0.92.to_f32) == 0.0.to_f32, "disoccluded specular history is rejected")
+end
+
+def test_volumetric_pan_and_ghost_responsiveness() -> Void
+  cap = 0.84.to_f32
+  pan_s = 2.2.to_f32
+  w_static = vdn.vdn_volumetric_hist_weight(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, pan_s, cap, 0.05.to_f32)
+  w_mid = vdn.vdn_volumetric_hist_weight(1.0.to_f32, 0.0.to_f32, 4.0.to_f32, pan_s, cap, 0.05.to_f32)
+  w_fast = vdn.vdn_volumetric_hist_weight(1.0.to_f32, 0.0.to_f32, 16.0.to_f32, pan_s, cap, 0.05.to_f32)
+  w_flux = vdn.vdn_volumetric_hist_weight(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, pan_s, cap, 0.70.to_f32)
+  w_pole = vdn.vdn_volumetric_hist_weight(1.0.to_f32, 1.0.to_f32, 1.0.to_f32, pan_s, cap, 0.05.to_f32)
+
+  t.assert(w_static > 0.80.to_f32, "static raymarch grain receives strong temporal accumulation")
+  t.assert(w_mid < w_static and w_fast < w_mid, "volumetric weight decreases under faster camera pans")
+  t.assert(w_fast < 0.25.to_f32, "rapid camera pan responds rapidly without lag")
+  t.assert(w_flux < 0.30.to_f32, "sudden volumetric luminance change rejects stale glow")
+  t.assert(w_pole == 0.0.to_f32, "disoccluded moving pole leaves zero glowing ghost weight")
+end
+
+def test_zero_nan_guards_on_dark_and_hdr_inputs() -> Void
+  zero_f = 0.0.to_f32
+  nan_v = zero_f / zero_f
+  pos_inf = 1.0.to_f32 / zero_f
+  neg_inf = -1.0.to_f32 / zero_f
+
+  t.assert(not vdn.vdn_is_finite(nan_v), "NaN detected as non-finite")
+  t.assert(not vdn.vdn_is_finite(pos_inf), "+Inf detected as non-finite")
+  t.assert(not vdn.vdn_is_finite(neg_inf), "-Inf detected as non-finite")
+
+  t.assert(vdn.vdn_sanitize_hdr(nan_v) == 0.0.to_f32, "NaN sanitizes to 0")
+  t.assert(vdn.vdn_sanitize_hdr(pos_inf) == 0.0.to_f32, "+Inf sanitizes to 0")
+  t.assert(vdn.vdn_sanitize_hdr(neg_inf) == 0.0.to_f32, "-Inf sanitizes to 0")
+  t.assert(vdn.vdn_sanitize_hdr(-5.0.to_f32) == 0.0.to_f32, "negative dark HDR clamps to 0")
+  t.assert(vdn.vdn_sanitize_hdr(0.0.to_f32) == 0.0.to_f32, "zero black HDR stays 0")
+  t.assert(vdn.vdn_sanitize_hdr(120000.0.to_f32) == 65504.0.to_f32, "extreme HDR clamps to rgba16f max")
+
+  t.assert(vdn.vdn_is_finite(vdn.vdn_roughness_hist_cap(nan_v, pos_inf)), "roughness cap finite under NaN/Inf")
+  t.assert(vdn.vdn_is_finite(vdn.vdn_pow_unit(0.0.to_f32, nan_v)), "pow_unit safe at zero base and NaN exp")
+  t.assert(vdn.vdn_is_finite(vdn.vdn_sqrt_pos(neg_inf)), "sqrt_pos safe at -Inf")
+  t.assert(vdn.vdn_is_finite(vdn.vdn_linearize_depth(nan_v, neg_inf, pos_inf, true)), "linearize_depth safe under NaN/Inf")
+
+  d_nan = vdn.vdn_disocc_weight(
+    nan_v, pos_inf, zero_f, neg_inf, false, nan_v,
+    nan_v, zero_f, zero_f,
+    zero_f, zero_f, zero_f,
+    nan_v, nan_v, pos_inf,
+    true, false
+  )
+  t.assert(vdn.vdn_is_finite(d_nan) and d_nan >= 0.0.to_f32 and d_nan <= 1.0.to_f32, "disocc finite and bounded on degenerate inputs")
+
+  w_sp_nan = vdn.vdn_specular_hist_weight(nan_v, pos_inf, nan_v, pos_inf, neg_inf, nan_v)
+  w_vl_nan = vdn.vdn_volumetric_hist_weight(neg_inf, nan_v, pos_inf, nan_v, pos_inf, nan_v)
+  t.assert(vdn.vdn_is_finite(w_sp_nan) and w_sp_nan >= 0.0.to_f32 and w_sp_nan <= 1.0.to_f32, "specular weight finite on NaN/Inf")
+  t.assert(vdn.vdn_is_finite(w_vl_nan) and w_vl_nan >= 0.0.to_f32 and w_vl_nan <= 1.0.to_f32, "volumetric weight finite on NaN/Inf")
+end

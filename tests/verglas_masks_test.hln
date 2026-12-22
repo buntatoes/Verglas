@@ -1,0 +1,250 @@
+# SPDX-License-Identifier: Apache-2.0
+# Unit and ABI-parity tests for the 3-channel reactive and thin-geometry stability mask module.
+
+import "std/test" as t
+import "../src/verglas_masks" as vm
+
+def f32_nan() -> F32
+  bits: U32 = 0x7FC00000
+  bitcast[F32](bits)
+end
+
+def f32_pos_inf() -> F32
+  bits: U32 = 0x7F800000
+  bitcast[F32](bits)
+end
+
+def f32_neg_inf() -> F32
+  bits: U32 = 0xFF800000
+  bitcast[F32](bits)
+end
+
+# Converts a linear view-space depth z in [near, far] into raw hardware depth [0, 1].
+def raw_depth_from_linear(z_lin: F32, near_p: F32, far_p: F32, reversed_z: Bool) -> F32
+  denom = (near_p * far_p) / z_lin
+  z_std = 1.0.to_f32 - (denom - near_p) / (far_p - near_p)
+  if reversed_z return 1.0.to_f32 - z_std end
+  z_std
+end
+
+def test_struct_sizes_and_descriptor_contract() -> Void
+  t.assert_eq_u64(sizeof[vm.VerglasReactiveMaskPush]().to_u64, 80, "push constant struct is 80 bytes")
+  t.assert_eq_u64(sizeof[vm.VerglasReactiveMaskUbo]().to_u64, 96, "params UBO struct is 96 bytes")
+  t.assert_eq_u64(sizeof[vm.VerglasRgb]().to_u64, 12, "rgb helper struct is 12 bytes")
+  t.assert_eq_u64(sizeof[vm.VerglasMaskRgba]().to_u64, 16, "rgba helper struct is 16 bytes")
+  t.assert_eq_u64(vm.vmask_push_bytes().to_u64, 80, "push byte getter matches struct")
+  t.assert_eq_u64(vm.vmask_ubo_bytes().to_u64, 96, "ubo byte getter matches struct")
+
+  t.assert_eq_u64(vm.vmask_binding_curr_color().to_u64, 0, "binding 0 curr_color")
+  t.assert_eq_u64(vm.vmask_binding_curr_depth().to_u64, 1, "binding 1 curr_depth")
+  t.assert_eq_u64(vm.vmask_binding_motion_vec().to_u64, 2, "binding 2 motion_vec")
+  t.assert_eq_u64(vm.vmask_binding_aux_mask().to_u64, 3, "binding 3 aux_mask")
+  t.assert_eq_u64(vm.vmask_binding_reactive_mask_out().to_u64, 4, "binding 4 reactive_mask_out")
+  t.assert_eq_u64(vm.vmask_binding_params_ubo().to_u64, 5, "binding 5 params_ubo")
+  t.assert_eq_u64(vm.vmask_workgroup_size_x().to_u64, 8, "workgroup x == 8")
+  t.assert_eq_u64(vm.vmask_workgroup_size_y().to_u64, 8, "workgroup y == 8")
+end
+
+def test_presets_ordering_and_bounds() -> Void
+  def_p = vm.vmask_push_default(1280, 720, 1920, 1080)
+  calm_p = vm.vmask_push_calm_water(1280, 720, 1920, 1080)
+  act_p = vm.vmask_push_heavy_action(1280, 720, 1920, 1080)
+
+  t.assert(calm_p.water_deep_react < def_p.water_deep_react, "calm water smooths deep water more than default")
+  t.assert(def_p.water_deep_react < act_p.water_deep_react, "heavy action reacts faster on water than default")
+  t.assert(calm_p.thin_strength > def_p.thin_strength, "calm water locks thin railings/wires tighter")
+  t.assert(act_p.thin_strength < def_p.thin_strength, "heavy action softens thin lock to avoid smear")
+  t.assert(act_p.hdr_threshold < def_p.hdr_threshold, "heavy action lowers HDR reactivity threshold")
+  t.assert(calm_p.hdr_threshold > def_p.hdr_threshold, "calm water raises HDR threshold for overcast reflections")
+  t.assert(def_p.render_w == 1280 and def_p.out_h == 1080, "preset preserves dimensions")
+end
+
+def test_emissive_r_hdr_spark_vs_overcast_noon_sky() -> Void
+  pc = vm.vmask_push_default(1280, 720, 1920, 1080)
+
+  # Uniform overcast noon sky (moderate and bright HDR) must stay strictly silent.
+  sky_mid = vm.VerglasRgb { r: 0.72.to_f32, g: 0.78.to_f32, b: 0.86.to_f32 }
+  r_sky = vm.vmask_eval_emissive_r(sky_mid, sky_mid, sky_mid, sky_mid, sky_mid, 0.0.to_f32, &pc)
+  t.assert(r_sky == 0.0.to_f32, "overcast noon sky produces zero .r reactivity")
+
+  sky_hdr = vm.VerglasRgb { r: 4.1.to_f32, g: 4.3.to_f32, b: 4.6.to_f32 }
+  r_sky_hdr = vm.vmask_eval_emissive_r(sky_hdr, sky_hdr, sky_hdr, sky_hdr, sky_hdr, 0.0.to_f32, &pc)
+  t.assert(r_sky_hdr == 0.0.to_f32, "bright uniform overcast sky stays silent without spike or chroma impulse")
+
+  # Bright HDR welding/muzzle spark on dark masonry fires strongly.
+  dark_bg = vm.VerglasRgb { r: 0.2.to_f32, g: 0.2.to_f32, b: 0.22.to_f32 }
+  spark = vm.VerglasRgb { r: 14.0.to_f32, g: 7.5.to_f32, b: 1.8.to_f32 }
+  r_spark = vm.vmask_eval_emissive_r(spark, dark_bg, dark_bg, dark_bg, dark_bg, 0.0.to_f32, &pc)
+  t.assert(r_spark >= 0.80.to_f32 and r_spark <= 1.0.to_f32, "HDR spark activates .r strongly")
+
+  # Saturated chroma impulse particle below HDR luma threshold still fires cleanly.
+  gray_bg = vm.VerglasRgb { r: 0.9.to_f32, g: 0.9.to_f32, b: 0.9.to_f32 }
+  blue_arc = vm.VerglasRgb { r: 0.2.to_f32, g: 1.2.to_f32, b: 6.0.to_f32 }
+  r_chroma = vm.vmask_eval_emissive_r(blue_arc, gray_bg, gray_bg, gray_bg, gray_bg, 0.0.to_f32, &pc)
+  t.assert(r_chroma > 0.25.to_f32, "saturated local chroma impulse activates .r")
+
+  # Pre-exposure scaling keeps an identically exposed sky silent even when buffered 2x brighter.
+  pc_pe2 = vm.vmask_push_default(1280, 720, 1920, 1080)
+  pc_pe2.pre_exposure = 2.0.to_f32
+  sky_2x = vm.VerglasRgb { r: 8.0.to_f32, g: 8.4.to_f32, b: 9.0.to_f32 }
+  r_sky_pe2 = vm.vmask_eval_emissive_r(sky_2x, sky_2x, sky_2x, sky_2x, sky_2x, 0.0.to_f32, &pc_pe2)
+  t.assert(r_sky_pe2 == 0.0.to_f32, "pre-exposed uniform sky remains silent")
+
+  # Aux emissive hint only applies when enable_aux_mask flag is set.
+  r_aux_off = vm.vmask_eval_emissive_r(dark_bg, dark_bg, dark_bg, dark_bg, dark_bg, 0.75.to_f32, &pc)
+  t.assert(r_aux_off == 0.0.to_f32, "aux emissive ignored when flag disabled")
+  pc_aux = pc
+  pc_aux.flags = pc_aux.flags | vm.vmask_flag_enable_aux_mask()
+  r_aux_on = vm.vmask_eval_emissive_r(dark_bg, dark_bg, dark_bg, dark_bg, dark_bg, 0.75.to_f32, &pc_aux)
+  t.assert(r_aux_on >= 0.74.to_f32 and r_aux_on <= 0.76.to_f32, "aux emissive forwarded when flag enabled")
+end
+
+def test_water_g_open_shallow_meniscus_and_dry_land() -> Void
+  pc = vm.vmask_push_default(1280, 720, 1920, 1080)
+  ubo = vm.vmask_ubo_water(-40.0.to_f32, 40.0.to_f32, -40.0.to_f32, 40.0.to_f32, -1.5.to_f32, true)
+
+  # Deep open water: water surface at y = -1.5, bed at y = -4.0 (column depth 2.5 m).
+  d_deep = raw_depth_from_linear(12.0.to_f32, pc.near_plane, pc.far_plane, false)
+  g_deep = vm.vmask_eval_water_g(0.0.to_f32, -4.0.to_f32, 10.0.to_f32, d_deep, 0.0.to_f32, 0.0.to_f32, &ubo, &pc)
+  t.assert(g_deep >= 0.37.to_f32 and g_deep <= 0.39.to_f32, "open deep water targets ~0.38 reactivity")
+
+  # Shallow water zone: bed at y = -1.75 (column depth 0.25 m).
+  d_shallow = raw_depth_from_linear(6.0.to_f32, pc.near_plane, pc.far_plane, false)
+  g_shallow = vm.vmask_eval_water_g(0.0.to_f32, -1.75.to_f32, 6.0.to_f32, d_shallow, 0.0.to_f32, 0.0.to_f32, &ubo, &pc)
+  t.assert(g_shallow >= 0.51.to_f32 and g_shallow <= 0.53.to_f32, "shallow water zone targets ~0.52 reactivity")
+  t.assert(g_shallow > g_deep, "shallow water reacts stronger than deep open water")
+
+  # Shoreline meniscus feather: column depth 0.04 m is between 0.0 and shallow target.
+  g_meniscus = vm.vmask_eval_water_g(0.0.to_f32, -1.54.to_f32, 6.0.to_f32, d_shallow, 0.0.to_f32, 0.0.to_f32, &ubo, &pc)
+  t.assert(g_meniscus > 0.0.to_f32 and g_meniscus < g_shallow, "shoreline meniscus smoothly feathers")
+
+  # Dry land above water plane (y = -0.2, water at -1.5) stays strictly zero.
+  d_dry = raw_depth_from_linear(8.0.to_f32, pc.near_plane, pc.far_plane, false)
+  g_dry = vm.vmask_eval_water_g(0.0.to_f32, -0.2.to_f32, 8.0.to_f32, d_dry, 0.0.to_f32, 0.0.to_f32, &ubo, &pc)
+  t.assert(g_dry == 0.0.to_f32, "dry land above water plane produces zero .g")
+
+  # Bed outside XZ bounds stays strictly zero.
+  g_outside = vm.vmask_eval_water_g(120.0.to_f32, -4.0.to_f32, 10.0.to_f32, d_deep, 0.0.to_f32, 0.0.to_f32, &ubo, &pc)
+  t.assert(g_outside == 0.0.to_f32, "point outside water XZ bounds produces zero .g")
+
+  # Foliage/alpha aux hint scales with motion when enabled.
+  pc_aux = pc
+  pc_aux.flags = pc_aux.flags | vm.vmask_flag_enable_aux_mask()
+  g_fol_still = vm.vmask_eval_water_g(0.0.to_f32, -0.2.to_f32, 8.0.to_f32, d_dry, 0.0.to_f32, 1.0.to_f32, &ubo, &pc_aux)
+  g_fol_wind = vm.vmask_eval_water_g(0.0.to_f32, -0.2.to_f32, 8.0.to_f32, d_dry, 4.0.to_f32, 1.0.to_f32, &ubo, &pc_aux)
+  t.assert(g_fol_still > 0.15.to_f32 and g_fol_wind > g_fol_still, "moving foliage increases .g reactivity over still foliage")
+end
+
+def test_thin_edge_b_wire_railing_vs_flat_slanted_wall() -> Void
+  pc = vm.vmask_push_default(1280, 720, 1920, 1080)
+  n = pc.near_plane
+  f = pc.far_plane
+
+  # Flat slanted wall: raw NDC depth is strictly affine in screen (x, y).
+  d_mid = raw_depth_from_linear(10.0.to_f32, n, f, false)
+  sx = 0.004.to_f32
+  sy = 0.002.to_f32
+  b_slant = vm.vmask_eval_thin_edge_b2(
+    d_mid,
+    d_mid - sy, d_mid + sy, d_mid - sx, d_mid + sx,
+    d_mid - 2.0.to_f32 * sy, d_mid + 2.0.to_f32 * sy, d_mid - 2.0.to_f32 * sx, d_mid + 2.0.to_f32 * sx,
+    0.5.to_f32, 0.45.to_f32, 0.55.to_f32, 0.48.to_f32, 0.52.to_f32,
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, &pc
+  )
+  t.assert(b_slant == 0.0.to_f32, "flat slanted wall yields strictly 0.0 in .b")
+
+  # Reversed-Z flat slanted wall also yields strictly 0.0.
+  pc_rev = pc
+  pc_rev.flags = pc_rev.flags | vm.vmask_flag_reversed_z()
+  d_mid_rev = raw_depth_from_linear(10.0.to_f32, n, f, true)
+  b_slant_rev = vm.vmask_eval_thin_edge_b2(
+    d_mid_rev,
+    d_mid_rev + sy, d_mid_rev - sy, d_mid_rev + sx, d_mid_rev - sx,
+    d_mid_rev + 2.0.to_f32 * sy, d_mid_rev - 2.0.to_f32 * sy, d_mid_rev + 2.0.to_f32 * sx, d_mid_rev - 2.0.to_f32 * sx,
+    0.5.to_f32, 0.45.to_f32, 0.55.to_f32, 0.48.to_f32, 0.52.to_f32,
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, &pc_rev
+  )
+  t.assert(b_slant_rev == 0.0.to_f32, "reversed-Z flat slanted wall yields strictly 0.0 in .b")
+
+  # 1-px vertical catenary wire at 12 m against 120 m overcast sky.
+  d_wire = raw_depth_from_linear(12.0.to_f32, n, f, false)
+  d_sky = raw_depth_from_linear(120.0.to_f32, n, f, false)
+  b_wire = vm.vmask_eval_thin_edge_b(
+    d_wire,
+    d_wire, d_wire, d_sky, d_sky,
+    0.08.to_f32, 0.08.to_f32, 0.08.to_f32, 0.85.to_f32, 0.85.to_f32,
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, &pc
+  )
+  t.assert(b_wire >= 0.85.to_f32 and b_wire <= 0.91.to_f32, "1-px wire silhouette activates strong .b stability")
+
+  # 2-px horizontal railing bar at 10 m against 25 m background wall.
+  d_rail = raw_depth_from_linear(10.0.to_f32, n, f, false)
+  d_wall = raw_depth_from_linear(25.0.to_f32, n, f, false)
+  b_rail2 = vm.vmask_eval_thin_edge_b2(
+    d_rail,
+    d_rail, d_wall, d_rail, d_rail,
+    d_wall, d_wall, d_rail, d_rail,
+    0.15.to_f32, 0.15.to_f32, 0.65.to_f32, 0.15.to_f32, 0.15.to_f32,
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, &pc
+  )
+  t.assert(b_rail2 >= 0.70.to_f32 and b_rail2 <= 0.91.to_f32, "2-px railing bar triggers .b via axial bracket")
+
+  # Thick solid building edge (foreground right, background left) must stay 0.0.
+  b_edge = vm.vmask_eval_thin_edge_b2(
+    d_rail,
+    d_rail, d_rail, d_wall, d_rail,
+    d_rail, d_rail, d_wall, d_rail,
+    0.20.to_f32, 0.20.to_f32, 0.20.to_f32, 0.75.to_f32, 0.20.to_f32,
+    0.0.to_f32, 0.0.to_f32, 0.0.to_f32, &pc
+  )
+  t.assert(b_edge == 0.0.to_f32, "wide solid building edge does not trigger thin-wire lock")
+
+  # Fast camera pan attenuates .b to prevent smearing thin wires.
+  b_wire_fast = vm.vmask_eval_thin_edge_b(
+    d_wire,
+    d_wire, d_wire, d_sky, d_sky,
+    0.08.to_f32, 0.08.to_f32, 0.08.to_f32, 0.85.to_f32, 0.85.to_f32,
+    12.0.to_f32, 0.0.to_f32, 0.0.to_f32, &pc
+  )
+  t.assert(b_wire_fast < b_wire * 0.40.to_f32, "rapid motion attenuates .b stability to prevent smearing")
+end
+
+def test_history_weight_clamping_and_nan_safety() -> Void
+  # Disocclusion zeroes history weight unconditionally.
+  w_disocc = vm.vmask_combine_history_weight(0.84.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  t.assert(w_disocc == 0.0.to_f32, "severe disocclusion yields zero history weight")
+
+  # Thin lock increases history weight slightly without exceeding anti-ghosting ceiling.
+  w_plain = vm.vmask_combine_history_weight(0.70.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  w_thin = vm.vmask_combine_history_weight(0.70.to_f32, 0.0.to_f32, 0.0.to_f32, 0.90.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  t.assert(w_thin > w_plain and w_thin <= 0.86.to_f32, "thin stability boosts history gently within ceiling")
+
+  # High HDR reactivity lowers history weight sharply.
+  w_spark = vm.vmask_combine_history_weight(0.84.to_f32, 0.85.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  t.assert(w_spark < 0.25.to_f32 and w_spark >= 0.0.to_f32, "spark reactivity drops history weight")
+
+  # Out-of-range inputs clamp cleanly to [0, 1].
+  w_hi = vm.vmask_combine_history_weight(5.0.to_f32, -2.0.to_f32, -1.0.to_f32, 9.0.to_f32, 4.0.to_f32, -3.0.to_f32, -1.0.to_f32)
+  t.assert(w_hi >= 0.0.to_f32 and w_hi <= 1.0.to_f32, "oversized inputs clamp to [0, 1]")
+
+  # NaN / +Inf / -Inf across all evaluators return finite values in [0, 1].
+  nan = f32_nan()
+  pinf = f32_pos_inf()
+  ninf = f32_neg_inf()
+  pc = vm.vmask_push_default(1280, 720, 1920, 1080)
+  ubo = vm.vmask_ubo_water(-10.0.to_f32, 10.0.to_f32, -10.0.to_f32, 10.0.to_f32, -1.0.to_f32, true)
+  bad_rgb = vm.VerglasRgb { r: nan, g: pinf, b: ninf }
+
+  r_nan = vm.vmask_eval_emissive_r(bad_rgb, bad_rgb, bad_rgb, bad_rgb, bad_rgb, nan, &pc)
+  g_nan = vm.vmask_eval_water_g(nan, pinf, ninf, nan, pinf, nan, &ubo, &pc)
+  b_nan = vm.vmask_eval_thin_edge_b(nan, pinf, ninf, nan, pinf, nan, pinf, ninf, nan, pinf, nan, pinf, nan, &pc)
+  a_nan = vm.vmask_eval_confidence_a(nan, pinf, ninf, false)
+  w_nan = vm.vmask_combine_history_weight(nan, pinf, ninf, nan, 1.0.to_f32, pinf, ninf)
+
+  t.assert(vm.vmask_is_finite(r_nan) and r_nan >= 0.0.to_f32 and r_nan <= 1.0.to_f32, ".r is NaN/Inf safe")
+  t.assert(vm.vmask_is_finite(g_nan) and g_nan >= 0.0.to_f32 and g_nan <= 1.0.to_f32, ".g is NaN/Inf safe")
+  t.assert(vm.vmask_is_finite(b_nan) and b_nan >= 0.0.to_f32 and b_nan <= 1.0.to_f32, ".b is NaN/Inf safe")
+  t.assert(vm.vmask_is_finite(a_nan) and a_nan >= 0.0.to_f32 and a_nan <= 1.0.to_f32, ".a is NaN/Inf safe")
+  t.assert(vm.vmask_is_finite(w_nan) and w_nan >= 0.0.to_f32 and w_nan <= 1.0.to_f32, "history weight is NaN/Inf safe")
+  t.assert(vm.vmask_eval_confidence_a(0.0.to_f32, 0.0.to_f32, 1.0.to_f32, true) == 0.0.to_f32, "reset zeroes confidence")
+end

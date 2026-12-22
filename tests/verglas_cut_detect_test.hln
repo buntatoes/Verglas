@@ -1,0 +1,477 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit and scenario tests for src/verglas_cut_detect.hln.
+
+import "std/test" as t
+import "../src/verglas_cut_detect" as vcd
+
+const test_deg_to_rad: F64 = 3.14159265358979323846 / 180.0
+
+extern "C" def vcd_test_sin(x: F64) -> F64 = "sin"
+extern "C" def vcd_test_cos(x: F64) -> F64 = "cos"
+
+def make_snap(
+  px: F64, py: F64, pz: F64,
+  yaw_deg: F64, pitch_deg: F64,
+  fov_deg: F32, exposure: F32, tod_hours: F32,
+  rw: U32, rh: U32, ow: U32, oh: U32
+) -> vcd.VerglasCameraSnapshot
+  yr = yaw_deg * test_deg_to_rad
+  pr = pitch_deg * test_deg_to_rad
+  cp = vcd_test_cos(pr)
+  vcd.VerglasCameraSnapshot {
+    pos_x: px, pos_y: py, pos_z: pz,
+    fwd_x: (vcd_test_sin(yr) * cp).to_f32,
+    fwd_y: vcd_test_sin(pr).to_f32,
+    fwd_z: (-vcd_test_cos(yr) * cp).to_f32,
+    fov_y_deg: fov_deg,
+    exposure: exposure,
+    tod_hours: tod_hours,
+    render_w: rw, render_h: rh,
+    output_w: ow, output_h: oh
+  }
+end
+
+def base_snap() -> vcd.VerglasCameraSnapshot
+  make_snap(0.0, 1.7, 0.0, 0.0, 0.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+end
+
+def advance_cooldown(state: Ptr[vcd.VerglasCutState], cfg: Ptr[vcd.VerglasCutConfig], snap: Ptr[vcd.VerglasCameraSnapshot], count: U32) -> Void
+  i: U32 = 0
+  while i < count
+    r = vcd.vcd_evaluate(state, cfg, snap)
+    t.assert(!r.should_reset, "advance frame must not reset")
+    i = i + 1
+  end
+end
+
+def make_nan_f64() -> F64
+  bitcast[F64](0x7FF8000000000001.to_u64)
+end
+
+def make_inf_f32() -> F32
+  bitcast[F32](0x7F800000.to_u32)
+end
+
+def test_first_frame_and_temporal_flags_preservation() -> Void
+  state = vcd.vcd_init_state()
+  cfg = vcd.vcd_default_config()
+  cfg.base_temporal_flags = vcd.vcd_temporal_flag_reversed_z() | vcd.vcd_temporal_flag_disable_perceptual() | vcd.vcd_temporal_flag_disable_velocity_factor()
+
+  s0 = base_snap()
+  r0 = vcd.vcd_evaluate(&state, &cfg, &s0)
+  t.assert(r0.should_reset, "first frame must reset")
+  t.assert(r0.reason_mask == vcd.vcd_reason_first_frame(), "first frame reason mask exact")
+  t.assert(r0.frames_since_reset == 0, "frames_since_reset resets to 0")
+  expected_reset_flags = cfg.base_temporal_flags | vcd.vcd_temporal_flag_reset_history()
+  t.assert(r0.suggested_temporal_flags == expected_reset_flags, "bit 0 set while preserving bits 1..3")
+
+  # Even if caller left bit 0 set in base_temporal_flags, normal frame clears bit 0.
+  cfg.base_temporal_flags = expected_reset_flags
+  r1 = vcd.vcd_evaluate(&state, &cfg, &s0)
+  t.assert(!r1.should_reset, "steady second frame must not reset")
+  t.assert(r1.reason_mask == vcd.vcd_reason_none(), "steady reason is none")
+  t.assert(r1.frames_since_reset == 1, "frames_since_reset advances to 1")
+  expected_keep_flags = vcd.vcd_temporal_flag_reversed_z() | vcd.vcd_temporal_flag_disable_perceptual() | vcd.vcd_temporal_flag_disable_velocity_factor()
+  t.assert(r1.suggested_temporal_flags == expected_keep_flags, "bit 0 cleared while preserving bits 1..3")
+end
+
+def test_all_individual_reason_flags() -> Void
+  cfg = vcd.vcd_default_config()
+
+  # POS_JUMP (void rescue / scene spawn / shot_01 -> shot_02)
+  state = vcd.vcd_init_state()
+  s0 = base_snap()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  advance_cooldown(&state, &cfg, &s0, 3)
+  s_pos = make_snap(0.0, 1.7, -12.0, 0.0, 0.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  rp = vcd.vcd_evaluate(&state, &cfg, &s_pos)
+  t.assert(rp.should_reset and rp.reason_mask == vcd.vcd_reason_pos_jump(), "POS_JUMP detected")
+
+  # ROT_JUMP (> 90 deg instant turn)
+  s_rot = make_snap(0.0, 1.7, 0.0, 125.0, 0.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  advance_cooldown(&state, &cfg, &s0, 3)
+  rr = vcd.vcd_evaluate(&state, &cfg, &s_rot)
+  t.assert(rr.should_reset and rr.reason_mask == vcd.vcd_reason_rot_jump(), "ROT_JUMP detected")
+
+  # FOV_JUMP (e.g. instant zoom / shot lens cut)
+  s_fov = make_snap(0.0, 1.7, 0.0, 0.0, 0.0, 30.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  advance_cooldown(&state, &cfg, &s0, 3)
+  rf = vcd.vcd_evaluate(&state, &cfg, &s_fov)
+  t.assert(rf.should_reset and rf.reason_mask == vcd.vcd_reason_fov_jump(), "FOV_JUMP detected")
+
+  # EXPOSURE_JUMP (> 2 EV stops: 1.0 -> 5.0 is ~2.32 stops)
+  s_exp = make_snap(0.0, 1.7, 0.0, 0.0, 0.0, 60.0, 5.0, 12.5, 1280, 720, 1920, 1080)
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  advance_cooldown(&state, &cfg, &s0, 3)
+  re = vcd.vcd_evaluate(&state, &cfg, &s_exp)
+  t.assert(re.should_reset and re.reason_mask == vcd.vcd_reason_exposure_jump(), "EXPOSURE_JUMP detected (brighten)")
+
+  # EXPOSURE_JUMP darken (> 2 EV stops: 1.0 -> 0.2 is ~2.32 stops)
+  s_exp_dark = make_snap(0.0, 1.7, 0.0, 0.0, 0.0, 60.0, 0.2, 12.5, 1280, 720, 1920, 1080)
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  advance_cooldown(&state, &cfg, &s0, 3)
+  red = vcd.vcd_evaluate(&state, &cfg, &s_exp_dark)
+  t.assert(red.should_reset and red.reason_mask == vcd.vcd_reason_exposure_jump(), "EXPOSURE_JUMP detected (darken)")
+
+  # TOD_JUMP (12:30 -> 22:00)
+  s_tod = make_snap(0.0, 1.7, 0.0, 0.0, 0.0, 60.0, 1.0, 22.0, 1280, 720, 1920, 1080)
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  advance_cooldown(&state, &cfg, &s0, 3)
+  rt = vcd.vcd_evaluate(&state, &cfg, &s_tod)
+  t.assert(rt.should_reset and rt.reason_mask == vcd.vcd_reason_tod_jump(), "TOD_JUMP detected (12:30 -> 22:00)")
+
+  # RESIZE via render extent change
+  s_ren_res = make_snap(0.0, 1.7, 0.0, 0.0, 0.0, 60.0, 1.0, 12.5, 960, 540, 1920, 1080)
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  advance_cooldown(&state, &cfg, &s0, 3)
+  rrs = vcd.vcd_evaluate(&state, &cfg, &s_ren_res)
+  t.assert(rrs.should_reset and rrs.reason_mask == vcd.vcd_reason_resize(), "RESIZE detected on render_w/h change")
+
+  # RESIZE via output extent change
+  s_out_res = make_snap(0.0, 1.7, 0.0, 0.0, 0.0, 60.0, 1.0, 12.5, 1280, 720, 2560, 1440)
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  advance_cooldown(&state, &cfg, &s0, 3)
+  rro = vcd.vcd_evaluate(&state, &cfg, &s_out_res)
+  t.assert(rro.should_reset and rro.reason_mask == vcd.vcd_reason_resize(), "RESIZE detected on output_w/h change")
+
+  # RESIZE via explicit extent_changed flag (e.g. AA mode switch)
+  cfg_ext = cfg
+  cfg_ext.extent_changed = true
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  advance_cooldown(&state, &cfg, &s0, 3)
+  rre = vcd.vcd_evaluate(&state, &cfg_ext, &s0)
+  t.assert(rre.should_reset and rre.reason_mask == vcd.vcd_reason_resize(), "RESIZE detected on extent_changed")
+
+  # MANUAL reset
+  cfg_man = cfg
+  cfg_man.manual_reset = true
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  advance_cooldown(&state, &cfg, &s0, 3)
+  rm = vcd.vcd_evaluate(&state, &cfg_man, &s0)
+  t.assert(rm.should_reset and rm.reason_mask == vcd.vcd_reason_manual(), "MANUAL detected")
+
+  # Combined headless capture cut (shot_01 -> shot_02: pos + rot + fov + tod)
+  state = vcd.vcd_init_state()
+  s_shot1 = make_snap(10.0, 3.0, 5.0, 10.0, -5.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  s_shot2 = make_snap(-42.0, 12.0, 88.0, 165.0, -18.0, 42.0, 1.0, 22.0, 1280, 720, 1920, 1080)
+  _ = vcd.vcd_evaluate(&state, &cfg, &s_shot1)
+  advance_cooldown(&state, &cfg, &s_shot1, 3)
+  rc = vcd.vcd_evaluate(&state, &cfg, &s_shot2)
+  expected_cut = vcd.vcd_reason_pos_jump() | vcd.vcd_reason_rot_jump() | vcd.vcd_reason_fov_jump() | vcd.vcd_reason_tod_jump()
+  t.assert(rc.should_reset and rc.reason_mask == expected_cut, "capture shot cut flags all active reasons")
+end
+
+def test_no_false_positives_during_fast_gameplay_and_flicks() -> Void
+  state = vcd.vcd_init_state()
+  cfg = vcd.vcd_default_config()
+
+  px: F64 = 0.0
+  py: F64 = 1.7
+  pz: F64 = 0.0
+  yaw: F64 = 0.0
+  pitch: F64 = 0.0
+  fov: F32 = 60.0
+  exp: F32 = 1.0
+  tod: F32 = 12.0
+
+  s0 = make_snap(px, py, pz, yaw, pitch, fov, exp, tod, 1280, 720, 1920, 1080)
+  r0 = vcd.vcd_evaluate(&state, &cfg, &s0)
+  t.assert(r0.should_reset and r0.reason_mask == vcd.vcd_reason_first_frame(), "initial frame resets")
+
+  # Sprint (12 m/s @ 60 Hz = 0.20 m/frame, and @ 30 Hz = 0.40 m/frame)
+  i: I32 = 0
+  while i < 60
+    pz = pz - 0.20
+    s = make_snap(px, py, pz, yaw, pitch, fov, exp, tod, 1280, 720, 1920, 1080)
+    r = vcd.vcd_evaluate(&state, &cfg, &s)
+    t.assert(!r.should_reset, "sprint must not reset")
+    i = i + 1
+  end
+
+  # Crouch-slide + vault/mantle vertical impulse
+  i = 0
+  while i < 30
+    pz = pz - 0.45
+    py = py + 0.12
+    s = make_snap(px, py, pz, yaw, pitch, fov, exp, tod, 1280, 720, 1920, 1080)
+    r = vcd.vcd_evaluate(&state, &cfg, &s)
+    t.assert(!r.should_reset, "crouch-slide and vault must not reset")
+    i = i + 1
+  end
+
+  # High-speed grapple swing (24 m/s @ 30 Hz = 0.80 m/frame, and even 10 Hz = 2.4 m/frame)
+  i = 0
+  while i < 60
+    px = px + 0.60
+    py = py + 0.40
+    pz = pz - 0.35
+    yaw = yaw + 8.0
+    s = make_snap(px, py, pz, yaw, pitch, fov, exp, tod, 1280, 720, 1920, 1080)
+    r = vcd.vcd_evaluate(&state, &cfg, &s)
+    t.assert(!r.should_reset, "24 m/s grapple swing must not reset")
+    i = i + 1
+  end
+
+  # Fast mouse flicks (70 deg/frame and 85 deg/frame, both under 90 deg/frame)
+  s_flick1 = make_snap(px, py, pz, yaw + 70.0, pitch, fov, exp, tod, 1280, 720, 1920, 1080)
+  rf1 = vcd.vcd_evaluate(&state, &cfg, &s_flick1)
+  t.assert(!rf1.should_reset, "70 deg mouse flick must not reset")
+
+  s_flick2 = make_snap(px, py, pz, yaw - 15.0, pitch, fov, exp, tod, 1280, 720, 1920, 1080)
+  rf2 = vcd.vcd_evaluate(&state, &cfg, &s_flick2)
+  t.assert(!rf2.should_reset, "85 deg counter-flick must not reset")
+
+  # Smooth Time-of-Day scrubbing (0.05 h/frame across 480 frames = full 24h cycle)
+  # plus mild auto-exposure breathing and sprint FOV ramp
+  yaw = yaw - 15.0
+  i = 0
+  while i < 480
+    tod = tod + 0.05
+    if tod >= 24.0
+      tod = tod - 24.0
+    end
+    exp = 1.0 + 0.08 * vcd_test_sin(i.to_f64 * 0.1).to_f32
+    fov = 60.0 + 2.0 * vcd_test_sin(i.to_f64 * 0.05).to_f32
+    s = make_snap(px, py, pz, yaw, pitch, fov, exp, tod, 1280, 720, 1920, 1080)
+    r = vcd.vcd_evaluate(&state, &cfg, &s)
+    t.assert(!r.should_reset, "smooth ToD scrub, exposure drift, and FOV ramp must not reset")
+    i = i + 1
+  end
+end
+
+def test_tod_wraparound_and_yaw_wrap_immunity() -> Void
+  # 23:55 -> 00:05 is 10 minutes (~0.1667h), never 23.8333h
+  d_wrap = vcd.vcd_tod_delta_hours(23.9166667, 0.0833333)
+  t.assert(d_wrap > 0.16 and d_wrap < 0.175, "23:55 -> 00:05 delta is ~0.167h")
+  d_neg = vcd.vcd_tod_delta_hours(-0.0833333, 0.0833333)
+  t.assert(d_neg > 0.16 and d_neg < 0.175, "negative hour wraps cleanly")
+  d_big = vcd.vcd_tod_delta_hours(12.5, 22.0)
+  t.assert(d_big > 9.49 and d_big < 9.51, "12:30 -> 22:00 delta is 9.5h")
+
+  state = vcd.vcd_init_state()
+  cfg = vcd.vcd_default_config()
+  s_late = make_snap(0.0, 1.7, 0.0, 179.0, 0.0, 60.0, 1.0, 23.9166667, 1280, 720, 1920, 1080)
+  _ = vcd.vcd_evaluate(&state, &cfg, &s_late)
+
+  # Simultaneous 23:55 -> 00:05 ToD wrap AND +179 deg -> -179 deg yaw wrap (2 deg actual rotation)
+  s_early = make_snap(0.0, 1.7, 0.0, -179.0, 0.0, 60.0, 1.0, 0.0833333, 1280, 720, 1920, 1080)
+  rw = vcd.vcd_evaluate(&state, &cfg, &s_early)
+  t.assert(!rw.should_reset, "midnight ToD wrap and +-180 yaw wrap must not false-trigger")
+end
+
+def test_large_world_f64_precision() -> Void
+  state = vcd.vcd_init_state()
+  cfg = vcd.vcd_default_config()
+
+  # Far from origin where F32 ULP exceeds 1.0 m (at 1e8 m, F32 ULP is 8 m).
+  origin_x: F64 = 100000000.0
+  s0 = make_snap(origin_x, 2.0, -50000000.0, 0.0, 0.0, 60.0, 1.0, 12.0, 1280, 720, 1920, 1080)
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+
+  s1 = make_snap(origin_x + 0.25, 2.0, -50000000.15, 0.0, 0.0, 60.0, 1.0, 12.0, 1280, 720, 1920, 1080)
+  r1 = vcd.vcd_evaluate(&state, &cfg, &s1)
+  t.assert(!r1.should_reset, "sub-meter move far from origin must not reset")
+
+  s2 = make_snap(origin_x + 0.50, 2.0, -50000000.30, 0.0, 0.0, 60.0, 1.0, 12.0, 1280, 720, 1920, 1080)
+  r2 = vcd.vcd_evaluate(&state, &cfg, &s2)
+  t.assert(!r2.should_reset, "second sub-meter move completes cooldown without reset")
+
+  # Exact 4.5 m jump far from origin (smaller than F32 ULP at 1e8 m, easily resolved in F64).
+  s3 = make_snap(origin_x + 5.0, 2.0, -50000000.30, 0.0, 0.0, 60.0, 1.0, 12.0, 1280, 720, 1920, 1080)
+  r3 = vcd.vcd_evaluate(&state, &cfg, &s3)
+  t.assert(r3.should_reset and r3.reason_mask == vcd.vcd_reason_pos_jump(), "4.5m jump at 1e8m detected via F64")
+end
+
+def test_non_finite_spike_and_clean_recovery() -> Void
+  state = vcd.vcd_init_state()
+  cfg = vcd.vcd_default_config()
+
+  s0 = base_snap()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  advance_cooldown(&state, &cfg, &s0, 3)
+
+  # NaN position spike
+  s_nan = s0
+  s_nan.pos_x = make_nan_f64()
+  rn = vcd.vcd_evaluate(&state, &cfg, &s_nan)
+  t.assert(rn.should_reset, "NaN pos spike resets immediately")
+  t.assert((rn.reason_mask & vcd.vcd_reason_non_finite()) != 0, "NON_FINITE flag set on NaN pos")
+  t.assert(rn.frames_since_reset == 0, "frames_since_reset cleared on NaN")
+
+  # Recovery frame right after NaN resets cleanly via FIRST_FRAME and never poisons prev_*
+  r_rec = vcd.vcd_evaluate(&state, &cfg, &s0)
+  t.assert(r_rec.should_reset, "first valid frame after NaN resets cleanly")
+  t.assert((r_rec.reason_mask & vcd.vcd_reason_first_frame()) != 0, "FIRST_FRAME set on NaN recovery")
+  t.assert((r_rec.reason_mask & vcd.vcd_reason_non_finite()) == 0, "NON_FINITE cleared on recovery")
+
+  # Subsequent normal frame stays stable
+  r_ok = vcd.vcd_evaluate(&state, &cfg, &s0)
+  t.assert(!r_ok.should_reset, "frame after NaN recovery is stable")
+
+  # Inf exposure spike also triggers NON_FINITE and bypasses cooldown (next_since == 1 < 2)
+  s_inf = s0
+  s_inf.exposure = make_inf_f32()
+  ri = vcd.vcd_evaluate(&state, &cfg, &s_inf)
+  t.assert(ri.should_reset and (ri.reason_mask & vcd.vcd_reason_non_finite()) != 0, "Inf exposure bypasses cooldown with NON_FINITE")
+
+  # Degenerate zero-length forward vector triggers NON_FINITE
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  s_zero_fwd = s0
+  s_zero_fwd.fwd_x = 0.0
+  s_zero_fwd.fwd_y = 0.0
+  s_zero_fwd.fwd_z = 0.0
+  rz = vcd.vcd_evaluate(&state, &cfg, &s_zero_fwd)
+  t.assert(rz.should_reset and (rz.reason_mask & vcd.vcd_reason_non_finite()) != 0, "zero forward vector triggers NON_FINITE")
+end
+
+def make_nan_f32() -> F32
+  bitcast[F32](0x7FC00001.to_u32)
+end
+
+def test_cooldown_deferral_and_bypass_rules() -> Void
+  state = vcd.vcd_init_state()
+  cfg = vcd.vcd_default_config()
+  cfg.min_reset_cooldown_frames = 3
+
+  s0 = base_snap()
+  r0 = vcd.vcd_evaluate(&state, &cfg, &s0)
+  t.assert(r0.should_reset and r0.reason_mask == vcd.vcd_reason_first_frame(), "frame 0 FIRST_FRAME resets")
+
+  # Soft POS_JUMP on frame 1 (next_since=1 < 3) is suppressed and deferred
+  s_tele = make_snap(25.0, 1.7, 0.0, 0.0, 0.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  r1 = vcd.vcd_evaluate(&state, &cfg, &s_tele)
+  t.assert(!r1.should_reset, "POS_JUMP suppressed inside cooldown")
+  t.assert(r1.reason_mask == vcd.vcd_reason_none(), "reason_mask clear when suppressed")
+  t.assert(r1.suppressed_reason_mask == vcd.vcd_reason_pos_jump(), "suppressed_reason_mask records POS_JUMP")
+  t.assert(r1.frames_since_reset == 1, "frames_since_reset is 1")
+
+  # Frame 2 (next_since=2 < 3) still deferred because prev_* was held at s0
+  r2 = vcd.vcd_evaluate(&state, &cfg, &s_tele)
+  t.assert(!r2.should_reset and r2.suppressed_reason_mask == vcd.vcd_reason_pos_jump(), "POS_JUMP still deferred on frame 2")
+  t.assert(r2.frames_since_reset == 2, "frames_since_reset is 2")
+
+  # Frame 3 (next_since=3 >= 3) fires the deferred POS_JUMP
+  r3 = vcd.vcd_evaluate(&state, &cfg, &s_tele)
+  t.assert(r3.should_reset and r3.reason_mask == vcd.vcd_reason_pos_jump(), "deferred POS_JUMP fires once cooldown elapses")
+  t.assert(r3.frames_since_reset == 0, "frames_since_reset resets to 0")
+
+  # MANUAL bypasses cooldown immediately on next frame (next_since=1 < 3)
+  cfg_man = cfg
+  cfg_man.manual_reset = true
+  r4 = vcd.vcd_evaluate(&state, &cfg_man, &s_tele)
+  t.assert(r4.should_reset and r4.reason_mask == vcd.vcd_reason_manual(), "MANUAL bypasses cooldown")
+
+  # RESIZE bypasses cooldown immediately on next frame (next_since=1 < 3)
+  s_res = make_snap(25.0, 1.7, 0.0, 0.0, 0.0, 60.0, 1.0, 12.5, 1024, 576, 1920, 1080)
+  r5 = vcd.vcd_evaluate(&state, &cfg, &s_res)
+  t.assert(r5.should_reset and r5.reason_mask == vcd.vcd_reason_resize(), "RESIZE bypasses cooldown")
+
+  # Explicit state reset causes FIRST_FRAME bypass immediately on next frame (next_since=1 < 3)
+  vcd.vcd_reset_state(&state)
+  r6 = vcd.vcd_evaluate(&state, &cfg, &s_res)
+  t.assert(r6.should_reset and r6.reason_mask == vcd.vcd_reason_first_frame(), "FIRST_FRAME bypasses cooldown")
+
+  # Cooldown of 0 permits immediate back-to-back soft resets
+  cfg0 = vcd.vcd_default_config()
+  cfg0.min_reset_cooldown_frames = 0
+  s_a = base_snap()
+  s_b = make_snap(10.0, 1.7, 0.0, 0.0, 0.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  vcd.vcd_reset_state(&state)
+  _ = vcd.vcd_evaluate(&state, &cfg0, &s_a)
+  rb = vcd.vcd_evaluate(&state, &cfg0, &s_b)
+  t.assert(rb.should_reset and rb.reason_mask == vcd.vcd_reason_pos_jump(), "cooldown=0 allows immediate soft reset")
+end
+
+def test_threshold_boundaries_and_edge_cases() -> Void
+  cfg = vcd.vcd_default_config()
+  cfg.min_reset_cooldown_frames = 0
+  s0 = base_snap()
+
+  # Position jump boundary (default 4.0 m)
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  s_p_in = make_snap(3.99, 1.7, 0.0, 0.0, 0.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  t.assert(!vcd.vcd_evaluate(&state, &cfg, &s_p_in).should_reset, "3.99 m move stays below 4.0 m limit")
+  s_p_out = make_snap(8.00, 1.7, 0.0, 0.0, 0.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  rp = vcd.vcd_evaluate(&state, &cfg, &s_p_out)
+  t.assert(rp.should_reset and rp.reason_mask == vcd.vcd_reason_pos_jump(), "4.01 m move exceeds 4.0 m limit")
+
+  # Rotation boundary (default 90 deg), pitch cut, 180 deg flip, unnormalized forward, >pi disable
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  s_r_in = make_snap(0.0, 1.7, 0.0, 89.9, 0.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  t.assert(!vcd.vcd_evaluate(&state, &cfg, &s_r_in).should_reset, "89.9 deg flick stays below 90 deg limit")
+
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  s_r_out = make_snap(0.0, 1.7, 0.0, 90.1, 0.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  rr = vcd.vcd_evaluate(&state, &cfg, &s_r_out)
+  t.assert(rr.should_reset and rr.reason_mask == vcd.vcd_reason_rot_jump(), "90.1 deg cut exceeds 90 deg limit")
+
+  state = vcd.vcd_init_state()
+  s_pitch_dn = make_snap(0.0, 1.7, 0.0, 0.0, -50.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  s_pitch_up = make_snap(0.0, 1.7, 0.0, 0.0, 45.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  _ = vcd.vcd_evaluate(&state, &cfg, &s_pitch_dn)
+  rpc = vcd.vcd_evaluate(&state, &cfg, &s_pitch_up)
+  t.assert(rpc.should_reset and rpc.reason_mask == vcd.vcd_reason_rot_jump(), "95 deg pitch cut triggers ROT_JUMP")
+
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  s_unnorm = s0
+  s_unnorm.fwd_x = 0.0
+  s_unnorm.fwd_y = 0.0
+  s_unnorm.fwd_z = -5.0
+  t.assert(!vcd.vcd_evaluate(&state, &cfg, &s_unnorm).should_reset, "unnormalized identical forward does not reset")
+
+  cfg_no_rot = cfg
+  cfg_no_rot.yaw_pitch_jump_rad = 3.5
+  s_flip = make_snap(0.0, 1.7, 0.0, 180.0, 0.0, 60.0, 1.0, 12.5, 1280, 720, 1920, 1080)
+  t.assert(!vcd.vcd_evaluate(&state, &cfg_no_rot, &s_flip).should_reset, "threshold >= pi safely suppresses 180 deg ROT_JUMP")
+
+  # Exposure boundary (default 2.0 EV stops) and zero-exposure transitions
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  s_e2 = make_snap(0.0, 1.7, 0.0, 0.0, 0.0, 60.0, 4.0, 12.5, 1280, 720, 1920, 1080)
+  t.assert(!vcd.vcd_evaluate(&state, &cfg, &s_e2).should_reset, "exact 2.0 EV change stays within <= threshold")
+  s_e_over = make_snap(0.0, 1.7, 0.0, 0.0, 0.0, 60.0, 16.5, 12.5, 1280, 720, 1920, 1080)
+  re = vcd.vcd_evaluate(&state, &cfg, &s_e_over)
+  t.assert(re.should_reset and re.reason_mask == vcd.vcd_reason_exposure_jump(), "over 2.0 EV triggers EXPOSURE_JUMP")
+  s_e_zero = make_snap(0.0, 1.7, 0.0, 0.0, 0.0, 60.0, 0.0, 12.5, 1280, 720, 1920, 1080)
+  rz0 = vcd.vcd_evaluate(&state, &cfg, &s_e_zero)
+  t.assert(rz0.should_reset and rz0.reason_mask == vcd.vcd_reason_exposure_jump(), "positive -> zero exposure triggers EXPOSURE_JUMP")
+  t.assert(!vcd.vcd_evaluate(&state, &cfg, &s_e_zero).should_reset, "steady zero -> zero exposure does not reset")
+
+  # NaN in tod_hours, fov_y_deg, and config threshold
+  state = vcd.vcd_init_state()
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  s_nan_tod = s0
+  s_nan_tod.tod_hours = make_nan_f32()
+  t.assert((vcd.vcd_evaluate(&state, &cfg, &s_nan_tod).reason_mask & vcd.vcd_reason_non_finite()) != 0, "NaN tod triggers NON_FINITE")
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  s_nan_fov = s0
+  s_nan_fov.fov_y_deg = make_nan_f32()
+  t.assert((vcd.vcd_evaluate(&state, &cfg, &s_nan_fov).reason_mask & vcd.vcd_reason_non_finite()) != 0, "NaN fov triggers NON_FINITE")
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+  cfg_nan = cfg
+  cfg_nan.pos_jump_m = make_nan_f32()
+  t.assert((vcd.vcd_evaluate(&state, &cfg_nan, &s0).reason_mask & vcd.vcd_reason_non_finite()) != 0, "NaN config threshold triggers NON_FINITE")
+  _ = vcd.vcd_evaluate(&state, &cfg, &s0)
+
+  # High-day ToD modulo continuity (48.0 -> 48.05) and 24 m/s grapple at 10 Hz hitch (2.4 m/frame)
+  s_day2 = make_snap(0.0, 1.7, 0.0, 0.0, 0.0, 60.0, 1.0, 48.0, 1280, 720, 1920, 1080)
+  _ = vcd.vcd_evaluate(&state, &cfg, &s_day2)
+  s_day2_next = make_snap(2.4, 1.7, 0.0, 0.0, 0.0, 60.0, 1.0, 48.05, 1280, 720, 1920, 1080)
+  t.assert(!vcd.vcd_evaluate(&state, &cfg, &s_day2_next).should_reset, "24 m/s at 10 Hz and day-wrapped ToD scrub do not reset")
+end

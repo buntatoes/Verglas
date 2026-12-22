@@ -1,0 +1,558 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+
+import "std/test" as t
+import verglas_framegen_bridge as vfg
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+def abs_f64(x: F64) -> F64
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+def approx_f32(a: F32, b: F32, eps: F32) -> Bool
+  abs_f32(a - b) <= eps
+end
+
+def approx_f64(a: F64, b: F64, eps: F64) -> Bool
+  abs_f64(a - b) <= eps
+end
+
+def make_input(ts_ms: F64, dt_ms: F32, w: U32, h: U32, luma: F32, motion: F32, conf: F32) -> vfg.VfgFrameInput
+  vfg.VfgFrameInput {
+    timestamp_ms: ts_ms,
+    real_dt_ms: dt_ms,
+    output_width: w,
+    output_height: h,
+    avg_luma: luma,
+    motion_energy: motion,
+    flow_confidence: conf,
+    cam_pos_x: 0.0,
+    cam_pos_y: 1.7,
+    cam_pos_z: 0.0,
+    cam_fwd_x: 0.0,
+    cam_fwd_y: 0.0,
+    cam_fwd_z: -1.0,
+    menu_open: 0,
+    explicit_reset: 0
+  }
+end
+
+def test_abi_sizes_offsets_and_bindings() -> Void
+  t.assert_eq_u64(sizeof[vfg.VfgFrameGenPush]().to_u64, 48, "VfgFrameGenPush size 48B")
+  t.assert_eq_u64(sizeof[vfg.VfgLumaPrepPush]().to_u64, 32, "VfgLumaPrepPush size 32B")
+  t.assert_eq_u64(sizeof[vfg.VfgExtent]().to_u64, 8, "VfgExtent size 8B")
+  t.assert_eq_u64(sizeof[vfg.VfgDispatch]().to_u64, 12, "VfgDispatch size 12B")
+  t.assert_eq_u64(vfg.vfg_fg_push_bytes().to_u64, 48, "getter fg push bytes")
+  t.assert_eq_u64(vfg.vfg_lp_push_bytes().to_u64, 32, "getter lp push bytes")
+
+  # Exact GLSL field offsets for FrameGenPush (48B)
+  fg = vfg.VfgFrameGenPush.zero()
+  fg_base: Usize = bitcast[Usize](&fg)
+  t.assert_eq_u64((bitcast[Usize](&fg.output_width) - fg_base).to_u64, 0, "fg output_width @ 0")
+  t.assert_eq_u64((bitcast[Usize](&fg.output_height) - fg_base).to_u64, 4, "fg output_height @ 4")
+  t.assert_eq_u64((bitcast[Usize](&fg.inv_output_width) - fg_base).to_u64, 8, "fg inv_output_width @ 8")
+  t.assert_eq_u64((bitcast[Usize](&fg.inv_output_height) - fg_base).to_u64, 12, "fg inv_output_height @ 12")
+  t.assert_eq_u64((bitcast[Usize](&fg.motion_scale_x) - fg_base).to_u64, 16, "fg motion_scale_x @ 16")
+  t.assert_eq_u64((bitcast[Usize](&fg.motion_scale_y) - fg_base).to_u64, 20, "fg motion_scale_y @ 20")
+  t.assert_eq_u64((bitcast[Usize](&fg.interp_t) - fg_base).to_u64, 24, "fg interp_t @ 24")
+  t.assert_eq_u64((bitcast[Usize](&fg.near_plane) - fg_base).to_u64, 28, "fg near_plane @ 28")
+  t.assert_eq_u64((bitcast[Usize](&fg.far_plane) - fg_base).to_u64, 32, "fg far_plane @ 32")
+  t.assert_eq_u64((bitcast[Usize](&fg.global_confidence) - fg_base).to_u64, 36, "fg global_confidence @ 36")
+  t.assert_eq_u64((bitcast[Usize](&fg.flags) - fg_base).to_u64, 40, "fg flags @ 40")
+  t.assert_eq_u64((bitcast[Usize](&fg.pad0) - fg_base).to_u64, 44, "fg pad0 @ 44")
+
+  # Exact GLSL field offsets for LumaPrepPush (32B)
+  lp = vfg.VfgLumaPrepPush.zero()
+  lp_base: Usize = bitcast[Usize](&lp)
+  t.assert_eq_u64((bitcast[Usize](&lp.src_width) - lp_base).to_u64, 0, "lp src_width @ 0")
+  t.assert_eq_u64((bitcast[Usize](&lp.src_height) - lp_base).to_u64, 4, "lp src_height @ 4")
+  t.assert_eq_u64((bitcast[Usize](&lp.dst_width) - lp_base).to_u64, 8, "lp dst_width @ 8")
+  t.assert_eq_u64((bitcast[Usize](&lp.dst_height) - lp_base).to_u64, 12, "lp dst_height @ 12")
+  t.assert_eq_u64((bitcast[Usize](&lp.motion_scale_x) - lp_base).to_u64, 16, "lp motion_scale_x @ 16")
+  t.assert_eq_u64((bitcast[Usize](&lp.motion_scale_y) - lp_base).to_u64, 20, "lp motion_scale_y @ 20")
+  t.assert_eq_u64((bitcast[Usize](&lp.level) - lp_base).to_u64, 24, "lp level @ 24")
+  t.assert_eq_u64((bitcast[Usize](&lp.exposure_bias) - lp_base).to_u64, 28, "lp exposure_bias @ 28")
+
+  # Descriptor bindings (set = 0) & flag bits
+  t.assert_eq_u64(vfg.vfg_descriptor_set().to_u64, 0, "set 0")
+  t.assert_eq_u64(vfg.vfg_local_size_x().to_u64, 8, "local_size_x 8")
+  t.assert_eq_u64(vfg.vfg_local_size_y().to_u64, 8, "local_size_y 8")
+  t.assert_eq_u64(vfg.vfg_local_size_z().to_u64, 1, "local_size_z 1")
+  t.assert_eq_u64(vfg.vfg_fg_bind_prev_frame().to_u64, 0, "fg b0")
+  t.assert_eq_u64(vfg.vfg_fg_bind_curr_frame().to_u64, 1, "fg b1")
+  t.assert_eq_u64(vfg.vfg_fg_bind_prev_depth().to_u64, 2, "fg b2")
+  t.assert_eq_u64(vfg.vfg_fg_bind_curr_depth().to_u64, 3, "fg b3")
+  t.assert_eq_u64(vfg.vfg_fg_bind_motion_prev_to_curr().to_u64, 4, "fg b4")
+  t.assert_eq_u64(vfg.vfg_fg_bind_motion_curr_to_prev().to_u64, 5, "fg b5")
+  t.assert_eq_u64(vfg.vfg_fg_bind_reactive_hud_mask().to_u64, 6, "fg b6")
+  t.assert_eq_u64(vfg.vfg_fg_bind_out_interp().to_u64, 7, "fg b7")
+  t.assert_eq_u64(vfg.vfg_lp_bind_src_luma().to_u64, 0, "lp b0")
+  t.assert_eq_u64(vfg.vfg_lp_bind_motion_vec().to_u64, 1, "lp b1")
+  t.assert_eq_u64(vfg.vfg_lp_bind_dst_pyramid().to_u64, 2, "lp b2")
+  t.assert_eq_u64(vfg.vfg_flag_reset_on_cut().to_u64, 1, "flag bit 0")
+  t.assert_eq_u64(vfg.vfg_flag_reversed_z().to_u64, 2, "flag bit 1")
+  t.assert_eq_u64(vfg.vfg_build_framegen_flags(0, 0).to_u64, 0, "flags 0")
+  t.assert_eq_u64(vfg.vfg_build_framegen_flags(1, 0).to_u64, 1, "flags cut")
+  t.assert_eq_u64(vfg.vfg_build_framegen_flags(0, 1).to_u64, 2, "flags revz")
+  t.assert_eq_u64(vfg.vfg_build_framegen_flags(7, 9).to_u64, 3, "flags both masked")
+end
+
+def test_workgroup_counts() -> Void
+  d0 = vfg.vfg_dispatch_2d(0, 1080)
+  t.assert_eq_u64(d0.x.to_u64, 0, "0w x")
+  t.assert_eq_u64(d0.y.to_u64, 0, "0w y")
+  t.assert_eq_u64(d0.z.to_u64, 0, "0w z")
+
+  d1 = vfg.vfg_dispatch_2d(1, 1)
+  t.assert_eq_u64(d1.x.to_u64, 1, "1x1 x")
+  t.assert_eq_u64(d1.y.to_u64, 1, "1x1 y")
+  t.assert_eq_u64(d1.z.to_u64, 1, "1x1 z")
+
+  d720 = vfg.vfg_dispatch_2d(1280, 720)
+  t.assert_eq_u64(d720.x.to_u64, 160, "1280x720 x")
+  t.assert_eq_u64(d720.y.to_u64, 90, "1280x720 y")
+  t.assert_eq_u64(d720.z.to_u64, 1, "1280x720 z")
+
+  d1080 = vfg.vfg_dispatch_2d(1920, 1080)
+  t.assert_eq_u64(d1080.x.to_u64, 240, "1920x1080 x")
+  t.assert_eq_u64(d1080.y.to_u64, 135, "1920x1080 y")
+  t.assert_eq_u64(d1080.z.to_u64, 1, "1920x1080 z")
+
+  d4k = vfg.vfg_dispatch_2d(3840, 2160)
+  t.assert_eq_u64(d4k.x.to_u64, 480, "3840x2160 x")
+  t.assert_eq_u64(d4k.y.to_u64, 270, "3840x2160 y")
+  t.assert_eq_u64(d4k.z.to_u64, 1, "3840x2160 z")
+
+  # Odd and boundary dimensions around multiples of 8
+  d_odd = vfg.vfg_dispatch_2d(1365, 769)
+  t.assert_eq_u64(d_odd.x.to_u64, 171, "1365 -> ceil(1365/8)=171")
+  t.assert_eq_u64(d_odd.y.to_u64, 97, "769 -> ceil(769/8)=97")
+  t.assert_eq_u64(vfg.vfg_workgroup_count(8).to_u64, 1, "8 -> 1")
+  t.assert_eq_u64(vfg.vfg_workgroup_count(9).to_u64, 2, "9 -> 2")
+  t.assert_eq_u64(vfg.vfg_workgroup_count(0xFFFFFFFF.to_u32).to_u64, 0x20000000, "overflow-safe max U32")
+end
+
+def check_pyramid_chain(w: U32, h: U32, expected_levels: U32, expected_l0_w: U32, expected_l0_h: U32) -> Void
+  needed: U32 = vfg.vfg_build_luma_pyramid_extents(w, h, nil, 0)
+  t.assert_eq_u64(needed.to_u64, expected_levels.to_u64, "pyramid level count query")
+
+  ext = StaticArray[vfg.VfgExtent, 16].zero()
+  pushes = StaticArray[vfg.VfgLumaPrepPush, 16].zero()
+  disps = StaticArray[vfg.VfgDispatch, 16].zero()
+  n_ext: U32 = vfg.vfg_build_luma_pyramid_extents(w, h, &ext[0], 16)
+  n_p: U32 = vfg.vfg_build_luma_pyramid_pushes(w, h, 1.0, 1.0, 0.25, &pushes[0], &disps[0], 16)
+  t.assert_eq_u64(n_ext.to_u64, expected_levels.to_u64, "extents count")
+  t.assert_eq_u64(n_p.to_u64, expected_levels.to_u64, "pushes count")
+  t.assert_eq_u64(ext[0].width.to_u64, expected_l0_w.to_u64, "level 0 w")
+  t.assert_eq_u64(ext[0].height.to_u64, expected_l0_h.to_u64, "level 0 h")
+  t.assert_eq_u64(pushes[0].src_width.to_u64, w.to_u64, "l0 push src w")
+  t.assert_eq_u64(pushes[0].src_height.to_u64, h.to_u64, "l0 push src h")
+
+  i: U32 = 0
+  while i < n_p
+    iu: Usize = i.to_usize
+    t.assert_eq_u64(pushes[iu].dst_width.to_u64, ext[iu].width.to_u64, "push dst w matches extent")
+    t.assert_eq_u64(pushes[iu].dst_height.to_u64, ext[iu].height.to_u64, "push dst h matches extent")
+    t.assert_eq_u64(pushes[iu].level.to_u64, i.to_u64, "push level index")
+    t.assert(approx_f32(pushes[iu].exposure_bias, 0.25, 0.00001), "exposure bias propagated")
+    t.assert_eq_u64(disps[iu].x.to_u64, vfg.vfg_workgroup_count(ext[iu].width).to_u64, "dispatch x")
+    t.assert_eq_u64(disps[iu].y.to_u64, vfg.vfg_workgroup_count(ext[iu].height).to_u64, "dispatch y")
+    t.assert_eq_u64(disps[iu].z.to_u64, 1, "dispatch z")
+    if i > 0
+      prev_u: Usize = (i - 1).to_usize
+      t.assert_eq_u64(pushes[iu].src_width.to_u64, ext[prev_u].width.to_u64, "chained src w")
+      t.assert_eq_u64(pushes[iu].src_height.to_u64, ext[prev_u].height.to_u64, "chained src h")
+      t.assert(ext[iu].width <= ext[prev_u].width, "monotonic width")
+      t.assert(ext[iu].height <= ext[prev_u].height, "monotonic height")
+    end
+    i = i + 1
+  end
+  last_u: Usize = (n_ext - 1).to_usize
+  t.assert_eq_u64(ext[last_u].width.to_u64, 1, "pyramid terminates width 1")
+  t.assert_eq_u64(ext[last_u].height.to_u64, 1, "pyramid terminates height 1")
+end
+
+def test_luma_pyramid_extents_and_conversion() -> Void
+  t.assert_eq_u64(vfg.vfg_build_luma_pyramid_extents(0, 1080, nil, 0).to_u64, 0, "0w pyramid")
+  t.assert_eq_u64(vfg.vfg_build_luma_pyramid_extents(1920, 0, nil, 0).to_u64, 0, "0h pyramid")
+
+  check_pyramid_chain(1, 1, 1, 1, 1)
+  check_pyramid_chain(1280, 720, 11, 640, 360)
+  check_pyramid_chain(1920, 1080, 11, 960, 540)
+  check_pyramid_chain(3840, 2160, 12, 1920, 1080)
+  check_pyramid_chain(1365, 767, 11, 683, 384)
+
+  # Truncation guard respects caller max_levels
+  small = StaticArray[vfg.VfgExtent, 3].zero()
+  t.assert_eq_u64(vfg.vfg_build_luma_pyramid_extents(1920, 1080, &small[0], 3).to_u64, 3, "truncated to max_levels")
+  t.assert_eq_u64(small[2].width.to_u64, 240, "truncated l2 w")
+  t.assert_eq_u64(small[2].height.to_u64, 135, "truncated l2 h")
+
+  # RG16F log2 luminance conversion helper
+  nan_f32: F32 = bitcast[F32](0x7FC00000.to_u32)
+  t.assert(approx_f32(vfg.vfg_avg_luma_from_mip_r(0.0, 0.0), 1.0, 0.0001), "log2(1)=0 -> 1")
+  t.assert(approx_f32(vfg.vfg_avg_luma_from_mip_r(-1.0, 0.0), 0.5, 0.0001), "2^-1 -> 0.5")
+  t.assert(approx_f32(vfg.vfg_avg_luma_from_mip_r(2.5, 0.5), 4.0, 0.0005), "2^(2.5-0.5) -> 4")
+  t.assert(approx_f32(vfg.vfg_avg_luma_from_mip_r(nan_f32, 0.0), 0.0, 0.00001), "NaN log_lum -> 0")
+end
+
+def test_state_machine_core_transitions_and_cadence() -> Void
+  ctx = vfg.VfgContext.zero()
+  cfg = vfg.vfg_default_config(0)
+  cfg.reversed_z = 1
+  vfg.vfg_init(&ctx, &cfg)
+  t.assert_eq_u64(ctx.state.to_u64, vfg.VfgState.disabled.to_u64, "starts disabled")
+
+  # Disabled frame emits only real frame with reset flag + reversed_z bit
+  inp0 = make_input(1000.0, 16.6667, 1920, 1080, 0.4, 0.05, 0.9)
+  p_dis = vfg.vfg_step(&ctx, &inp0)
+  t.assert_eq_u64(p_dis.state.to_u64, vfg.VfgState.disabled.to_u64, "stays disabled")
+  t.assert_eq_u64(p_dis.emit_interpolated.to_u64, 0, "disabled no interp")
+  t.assert_eq_u64(p_dis.frame_count_out.to_u64, 1, "disabled count 1")
+  t.assert_eq_u64(p_dis.fg_push.flags.to_u64, 3, "disabled sets cut + revz")
+
+  # Disabled -> Warmup (2 frames) -> Ready -> Interpolated
+  vfg.vfg_set_enabled(&ctx, 1)
+  t.assert_eq_u64(ctx.state.to_u64, vfg.VfgState.warmup.to_u64, "enabled -> warmup")
+
+  inp = make_input(1000.0, 16.0, 1920, 1080, 0.40, 0.04, 0.85)
+  p0 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p0.state.to_u64, vfg.VfgState.warmup.to_u64, "frame 0 warmup")
+  t.assert_eq_u64(p0.emit_interpolated.to_u64, 0, "warmup0 no interp")
+
+  inp.timestamp_ms = 1016.0
+  p1 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p1.state.to_u64, vfg.VfgState.warmup.to_u64, "frame 1 warmup")
+  t.assert_eq_u64(p1.emit_interpolated.to_u64, 0, "warmup1 no interp")
+
+  inp.timestamp_ms = 1032.0
+  p2 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p2.state.to_u64, vfg.VfgState.ready.to_u64, "warmup -> ready")
+  t.assert_eq_u64(p2.emit_interpolated.to_u64, 0, "ready no interp")
+
+  inp.timestamp_ms = 1048.0
+  p3 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p3.state.to_u64, vfg.VfgState.interpolated.to_u64, "ready -> interpolated")
+  t.assert_eq_u64(p3.emit_interpolated.to_u64, 1, "emit interp")
+  t.assert_eq_u64(p3.frame_count_out.to_u64, 2, "2x frame count")
+  t.assert(approx_f32(p3.interp_t, 0.5, 0.00001), "exact midpoint t=0.5")
+  t.assert(approx_f64(p3.interp_present_ms, 1040.0, 0.0001), "midpoint timestamp 1040ms")
+  t.assert(approx_f64(p3.real_present_ms, 1048.0, 0.0001), "real timestamp 1048ms")
+  t.assert(approx_f32(p3.half_interval_ms, 8.0, 0.0001), "half interval 8ms")
+  t.assert(approx_f32(p3.effective_fps, 125.0, 0.01), "effective 2x fps")
+  t.assert_eq_u64(p3.fg_push.flags.to_u64, 2, "interp clears cut, keeps revz")
+  t.assert(approx_f32(p3.fg_push.interp_t, 0.5, 0.00001), "push interp_t=0.5")
+  t.assert(approx_f32(p3.fg_push.global_confidence, 0.85, 0.00001), "push confidence")
+  t.assert_eq_u64(p3.dispatch.x.to_u64, 240, "push dispatch x")
+  t.assert_eq_u64(p3.dispatch.y.to_u64, 135, "push dispatch y")
+
+  # Second consecutive interpolated frame preserves uniform alternating cadence
+  inp.timestamp_ms = 1064.0
+  p4 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p4.state.to_u64, vfg.VfgState.interpolated.to_u64, "stays interpolated")
+  t.assert(approx_f64(p4.interp_present_ms, 1056.0, 0.0001), "midpoint timestamp 1056ms")
+  t.assert(approx_f64(p4.real_present_ms, 1064.0, 0.0001), "real timestamp 1064ms")
+
+  # Menu open pauses cleanly to Ready; closing menu resumes Ready -> Interpolated
+  inp.timestamp_ms = 1080.0
+  inp.menu_open = 1
+  pm = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(pm.state.to_u64, vfg.VfgState.ready.to_u64, "menu open -> ready")
+  t.assert_eq_u64(pm.reason.to_u64, vfg.VfgReason.menu_open.to_u64, "reason menu_open")
+  t.assert_eq_u64(pm.emit_interpolated.to_u64, 0, "menu pauses interp")
+  t.assert(approx_f32(pm.fg_push.global_confidence, 0.0, 0.00001), "menu zeroes push conf")
+
+  inp.timestamp_ms = 1096.0
+  inp.menu_open = 0
+  p_res = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_res.state.to_u64, vfg.VfgState.interpolated.to_u64, "menu close -> interpolated")
+  t.assert_eq_u64(p_res.emit_interpolated.to_u64, 1, "resumed interp")
+
+  # Scene cut -> ResetOnCut -> Warmup -> Warmup -> Ready -> Interpolated
+  inp.timestamp_ms = 1112.0
+  inp.avg_luma = 0.95
+  pc = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(pc.state.to_u64, vfg.VfgState.reset_on_cut.to_u64, "luma jump -> reset_on_cut")
+  t.assert_eq_u64(pc.reason.to_u64, vfg.VfgReason.scene_cut.to_u64, "reason scene_cut")
+  t.assert_eq_u64(pc.emit_interpolated.to_u64, 0, "cut no interp")
+  t.assert_eq_u64(pc.fg_push.flags.to_u64, 3, "cut sets bit 0 + revz")
+
+  inp.timestamp_ms = 1128.0
+  pw0 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(pw0.state.to_u64, vfg.VfgState.warmup.to_u64, "reset_on_cut -> warmup 0")
+  inp.timestamp_ms = 1144.0
+  pw1 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(pw1.state.to_u64, vfg.VfgState.warmup.to_u64, "reset_on_cut -> warmup 1")
+  inp.timestamp_ms = 1160.0
+  pr = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(pr.state.to_u64, vfg.VfgState.ready.to_u64, "post-cut warmup -> ready")
+  inp.timestamp_ms = 1176.0
+  pi = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(pi.state.to_u64, vfg.VfgState.interpolated.to_u64, "post-cut ready -> interpolated")
+
+  # Teleport and resize also trigger ResetOnCut with exact reasons
+  inp.timestamp_ms = 1192.0
+  inp.cam_pos_x = 25.0
+  ptp = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(ptp.state.to_u64, vfg.VfgState.reset_on_cut.to_u64, "teleport -> reset_on_cut")
+  t.assert_eq_u64(ptp.reason.to_u64, vfg.VfgReason.teleport.to_u64, "reason teleport")
+
+  inp.timestamp_ms = 1208.0
+  inp.output_width = 1280
+  inp.output_height = 720
+  prz = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(prz.state.to_u64, vfg.VfgState.reset_on_cut.to_u64, "resize -> reset_on_cut")
+  t.assert_eq_u64(prz.reason.to_u64, vfg.VfgReason.resize.to_u64, "reason resize")
+  t.assert_eq_u64(ctx.cut_count, 3, "three cuts recorded")
+end
+
+def test_fps_floor_and_confidence_hysteresis() -> Void
+  ctx = vfg.VfgContext.zero()
+  cfg = vfg.vfg_default_config(1)
+  cfg.warmup_frames = 1
+  cfg.min_real_fps = 30.0
+  cfg.recover_real_fps = 34.0
+  cfg.fps_recovery_frames = 4
+  cfg.min_confidence = 0.35
+  cfg.recover_confidence = 0.50
+  cfg.conf_recovery_frames = 2
+  vfg.vfg_init(&ctx, &cfg)
+
+  ts: F64 = 0.0
+  inp = make_input(ts, 16.6667, 1280, 720, 0.5, 0.02, 0.9)
+  _ = vfg.vfg_step(&ctx, &inp) # warmup
+  ts = ts + 16.6667
+  inp.timestamp_ms = ts
+  _ = vfg.vfg_step(&ctx, &inp) # ready
+  ts = ts + 16.6667
+  inp.timestamp_ms = ts
+  p_ok = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_ok.state.to_u64, vfg.VfgState.interpolated.to_u64, "60fps interpolated")
+
+  # Drop to 20 real fps (50ms) until EMA crosses below 30 fps floor
+  entered_low_fps = false
+  k: U32 = 0
+  while k < 6
+    ts = ts + 50.0
+    inp.timestamp_ms = ts
+    inp.real_dt_ms = 50.0
+    pk = vfg.vfg_step(&ctx, &inp)
+    if pk.state == vfg.VfgState.fallback_low_conf and pk.reason == vfg.VfgReason.low_fps
+      entered_low_fps = true
+      t.assert_eq_u64(pk.emit_interpolated.to_u64, 0, "low fps disables interp")
+    end
+    k = k + 1
+  end
+  t.assert(entered_low_fps, "entered FallbackLowConf below 30 real fps")
+
+  # Hover at 32 real fps (31.25ms): above 30 min but below 34 hysteresis recovery
+  h: U32 = 0
+  while h < 8
+    ts = ts + 31.25
+    inp.timestamp_ms = ts
+    inp.real_dt_ms = 31.25
+    ph = vfg.vfg_step(&ctx, &inp)
+    t.assert_eq_u64(ph.state.to_u64, vfg.VfgState.fallback_low_conf.to_u64, "32fps stays latched below 34fps recovery")
+    h = h + 1
+  end
+
+  # Recover cleanly at 60 fps (16.6667ms) through hysteresis streak -> Ready -> Interpolated
+  recovered_ready = false
+  recovered_interp = false
+  r: U32 = 0
+  while r < 8
+    ts = ts + 16.6667
+    inp.timestamp_ms = ts
+    inp.real_dt_ms = 16.6667
+    pr = vfg.vfg_step(&ctx, &inp)
+    if pr.state == vfg.VfgState.ready
+      recovered_ready = true
+    elsif pr.state == vfg.VfgState.interpolated and recovered_ready
+      recovered_interp = true
+    end
+    r = r + 1
+  end
+  t.assert(recovered_ready, "fps recovery passes through Ready")
+  t.assert(recovered_interp, "fps recovery resumes Interpolated")
+
+  # Optical-flow confidence dip & hysteresis
+  ts = ts + 16.6667
+  inp.timestamp_ms = ts
+  inp.flow_confidence = 0.20
+  p_lc = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_lc.state.to_u64, vfg.VfgState.fallback_low_conf.to_u64, "low conf fallback")
+  t.assert_eq_u64(p_lc.reason.to_u64, vfg.VfgReason.low_confidence.to_u64, "reason low_confidence")
+
+  # 0.42 is above min (0.35) but below recover (0.50): stays in fallback
+  ts = ts + 16.6667
+  inp.timestamp_ms = ts
+  inp.flow_confidence = 0.42
+  p_mid = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_mid.state.to_u64, vfg.VfgState.fallback_low_conf.to_u64, "mid conf stays latched")
+
+  # 2 consecutive frames >= 0.50 clear latch -> Ready -> Interpolated
+  ts = ts + 16.6667
+  inp.timestamp_ms = ts
+  inp.flow_confidence = 0.70
+  p_c1 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_c1.state.to_u64, vfg.VfgState.fallback_low_conf.to_u64, "conf streak 1 still fallback")
+
+  ts = ts + 16.6667
+  inp.timestamp_ms = ts
+  inp.flow_confidence = 0.75
+  p_c2 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_c2.state.to_u64, vfg.VfgState.ready.to_u64, "conf streak 2 -> ready")
+
+  ts = ts + 16.6667
+  inp.timestamp_ms = ts
+  inp.flow_confidence = 0.80
+  p_c3 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_c3.state.to_u64, vfg.VfgState.interpolated.to_u64, "conf recovered -> interpolated")
+end
+
+def test_nan_zero_dt_and_null_safety() -> Void
+  nan_f32: F32 = bitcast[F32](0x7FC00000.to_u32)
+  inf_f32: F32 = bitcast[F32](0x7F800000.to_u32)
+  nan_f64: F64 = bitcast[F64](0x7FF8000000000000.to_u64)
+
+  # Null context & null input never crash
+  p_nil = vfg.vfg_step(nil, nil)
+  t.assert_eq_u64(p_nil.state.to_u64, vfg.VfgState.disabled.to_u64, "nil ctx disabled")
+  t.assert_eq_u64(p_nil.emit_interpolated.to_u64, 0, "nil ctx no interp")
+
+  # Sanitized push constants reject NaN/Inf/inverted planes
+  fg_bad = vfg.vfg_build_framegen_push(1920, 1080, nan_f32, inf_f32, nan_f32, -1.0, 0.0, nan_f32, 0xFF)
+  t.assert(approx_f32(fg_bad.motion_scale_x, 1.0, 0.00001), "NaN ms_x -> 1")
+  t.assert(approx_f32(fg_bad.motion_scale_y, 1.0, 0.00001), "Inf ms_y -> 1")
+  t.assert(approx_f32(fg_bad.interp_t, 0.0, 0.00001), "NaN interp_t -> 0")
+  t.assert(approx_f32(fg_bad.near_plane, 0.1, 0.00001), "neg near -> 0.1")
+  t.assert(approx_f32(fg_bad.far_plane, 1000.0, 0.001), "bad far -> 1000")
+  t.assert(approx_f32(fg_bad.global_confidence, 0.0, 0.00001), "NaN conf -> 0")
+  t.assert_eq_u64(fg_bad.flags.to_u64, 3, "flags masked to low 2 bits")
+
+  # Zero dt, negative dt, NaN dt, and backward/NaN timestamps never corrupt pacing
+  ctx = vfg.VfgContext.zero()
+  cfg = vfg.vfg_default_config(1)
+  cfg.warmup_frames = 1
+  vfg.vfg_init(&ctx, &cfg)
+
+  inp = make_input(100.0, 16.0, 1280, 720, 0.5, 0.01, 0.9)
+  _ = vfg.vfg_step(&ctx, &inp) # warmup
+  inp.timestamp_ms = 116.0
+  _ = vfg.vfg_step(&ctx, &inp) # ready
+  inp.timestamp_ms = 132.0
+  p_good = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_good.state.to_u64, vfg.VfgState.interpolated.to_u64, "good baseline interp")
+
+  inp.timestamp_ms = 148.0
+  inp.real_dt_ms = 0.0
+  p_zdt = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_zdt.state.to_u64, vfg.VfgState.fallback_low_conf.to_u64, "zero dt fallback")
+  t.assert_eq_u64(p_zdt.reason.to_u64, vfg.VfgReason.invalid_dt.to_u64, "reason invalid_dt for 0")
+
+  inp.timestamp_ms = nan_f64
+  inp.real_dt_ms = nan_f32
+  p_ndt = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_ndt.state.to_u64, vfg.VfgState.fallback_low_conf.to_u64, "NaN dt fallback")
+  t.assert_eq_u64(p_ndt.reason.to_u64, vfg.VfgReason.invalid_dt.to_u64, "reason invalid_dt for NaN")
+  t.assert(p_ndt.real_fps_ema > 50.0, "EMA preserved across invalid dt")
+  t.assert(p_ndt.real_present_ms > 148.0, "monotonic synthesized ts on NaN ts")
+
+  inp.timestamp_ms = 10.0 # backward timestamp synthesized forward safely
+  inp.real_dt_ms = -5.0
+  p_neg = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_neg.reason.to_u64, vfg.VfgReason.invalid_dt.to_u64, "neg dt invalid")
+  t.assert(p_neg.real_present_ms > p_ndt.real_present_ms, "monotonic synthesized ts on backward ts")
+
+  # Valid dt recovers cleanly -> Ready -> Interpolated
+  inp.timestamp_ms = p_neg.real_present_ms + 16.0
+  inp.real_dt_ms = 16.0
+  p_r1 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_r1.state.to_u64, vfg.VfgState.ready.to_u64, "valid dt recovers to ready")
+  inp.timestamp_ms = p_r1.real_present_ms + 16.0
+  p_r2 = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_r2.state.to_u64, vfg.VfgState.interpolated.to_u64, "valid dt resumes interp")
+
+  # NaN luma forces ResetOnCut safely
+  inp.avg_luma = nan_f32
+  inp.timestamp_ms = p_r2.real_present_ms + 16.0
+  p_nl = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_nl.state.to_u64, vfg.VfgState.reset_on_cut.to_u64, "NaN luma triggers reset_on_cut")
+
+  # Force reset with none maps to explicit_reset; menu open during warmup holds warmup
+  vfg.vfg_force_reset(&ctx, vfg.VfgReason.none)
+  t.assert_eq_u64(ctx.state.to_u64, vfg.VfgState.reset_on_cut.to_u64, "force reset state")
+  t.assert_eq_u64(ctx.last_reason.to_u64, vfg.VfgReason.explicit_reset.to_u64, "force reset default reason")
+
+  inp.avg_luma = 0.5
+  inp.menu_open = 1
+  inp.timestamp_ms = p_nl.real_present_ms + 16.0
+  p_mw = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_mw.state.to_u64, vfg.VfgState.warmup.to_u64, "menu open during warmup stays warmup")
+  t.assert_eq_u64(p_mw.reason.to_u64, vfg.VfgReason.menu_open.to_u64, "menu open reason during warmup")
+  t.assert_eq_u64(ctx.warmup_remaining.to_u64, 1, "warmup countdown paused while menu open")
+
+  # Close menu -> finish warmup -> ready -> interpolated
+  inp.menu_open = 0
+  inp.timestamp_ms = p_mw.real_present_ms + 16.0
+  _ = vfg.vfg_step(&ctx, &inp) # warmup
+  inp.timestamp_ms = inp.timestamp_ms + 16.0
+  _ = vfg.vfg_step(&ctx, &inp) # ready
+  inp.timestamp_ms = inp.timestamp_ms + 16.0
+  p_back = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_back.state.to_u64, vfg.VfgState.interpolated.to_u64, "resumed interp after menu warmup")
+
+  # NaN confidence drops cleanly to FallbackLowConf (not crash or poison)
+  inp.flow_confidence = nan_f32
+  inp.timestamp_ms = p_back.real_present_ms + 16.0
+  p_nc = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_nc.state.to_u64, vfg.VfgState.fallback_low_conf.to_u64, "NaN conf -> FallbackLowConf")
+  t.assert_eq_u64(p_nc.reason.to_u64, vfg.VfgReason.low_confidence.to_u64, "NaN conf reason")
+  t.assert(approx_f32(p_nc.fg_push.global_confidence, 0.0, 0.00001), "NaN conf push zeroed")
+
+  # Camera rotation teleport (dot < 0.70) triggers ResetOnCut
+  inp.flow_confidence = 0.9
+  inp.cam_fwd_x = 1.0
+  inp.cam_fwd_z = 0.0
+  inp.timestamp_ms = p_nc.real_present_ms + 16.0
+  p_rot = vfg.vfg_step(&ctx, &inp)
+  t.assert_eq_u64(p_rot.state.to_u64, vfg.VfgState.reset_on_cut.to_u64, "90-deg snap -> reset_on_cut")
+  t.assert_eq_u64(p_rot.reason.to_u64, vfg.VfgReason.teleport.to_u64, "rotation snap reason teleport")
+
+  # Zero forward vectors skip rotation dot check (pose-less callers still interpolate)
+  cfg_z = vfg.vfg_default_config(1)
+  cfg_z.warmup_frames = 1
+  ctx_z = vfg.VfgContext.zero()
+  vfg.vfg_init(&ctx_z, &cfg_z)
+  iz = make_input(0.0, 16.0, 1280, 720, 0.5, 0.01, 0.9)
+  iz.cam_fwd_x = 0.0
+  iz.cam_fwd_y = 0.0
+  iz.cam_fwd_z = 0.0
+  _ = vfg.vfg_step(&ctx_z, &iz)
+  iz.timestamp_ms = 16.0
+  _ = vfg.vfg_step(&ctx_z, &iz)
+  iz.timestamp_ms = 32.0
+  pz_i = vfg.vfg_step(&ctx_z, &iz)
+  t.assert_eq_u64(pz_i.state.to_u64, vfg.VfgState.interpolated.to_u64, "zero fwd skips rot cut")
+
+  # Disable while interpolated -> disabled; re-enable -> warmup
+  vfg.vfg_set_enabled(&ctx_z, 0)
+  t.assert_eq_u64(ctx_z.state.to_u64, vfg.VfgState.disabled.to_u64, "disable drops to disabled")
+  vfg.vfg_set_enabled(&ctx_z, 1)
+  t.assert_eq_u64(ctx_z.state.to_u64, vfg.VfgState.warmup.to_u64, "re-enable returns to warmup")
+
+  # Non-finite luma_prep push sanitization
+  lp_bad = vfg.vfg_build_luma_prep_push(1920, 1080, 960, 540, nan_f32, inf_f32, 0, nan_f32)
+  t.assert(approx_f32(lp_bad.motion_scale_x, 1.0, 0.00001), "lp NaN ms_x -> 1")
+  t.assert(approx_f32(lp_bad.motion_scale_y, 1.0, 0.00001), "lp Inf ms_y -> 1")
+  t.assert(approx_f32(lp_bad.exposure_bias, 0.0, 0.00001), "lp NaN exp_bias -> 0")
+end

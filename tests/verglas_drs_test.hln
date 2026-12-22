@@ -1,0 +1,454 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+
+import "std/test" as t
+import verglas_drs as drs
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+def approx_eq(a: F32, b: F32, eps: F32) -> Bool
+  abs_f32(a - b) <= eps
+end
+
+def is_finite_f32(x: F32) -> Bool
+  (bitcast[U32](x) & 0x7F800000.to_u32) != 0x7F800000.to_u32
+end
+
+def check_even_extent(ext: drs.VerglasDrsExtent, out_w: U32, out_h: U32, exp_w: U32, exp_h: U32) -> Void
+  t.assert(ext.width >= 64, "extent width >= 64")
+  t.assert(ext.height >= 64, "extent height >= 64")
+  t.assert_eq_u64((ext.width % 2).to_u64, 0, "extent width even")
+  t.assert_eq_u64((ext.height % 2).to_u64, 0, "extent height even")
+  if out_w >= 64
+    t.assert(ext.width <= out_w, "extent width <= output")
+  end
+  if out_h >= 64
+    t.assert(ext.height <= out_h, "extent height <= output")
+  end
+  t.assert_eq_u64(ext.width.to_u64, exp_w.to_u64, "expected width")
+  t.assert_eq_u64(ext.height.to_u64, exp_h.to_u64, "expected height")
+end
+
+def sim_gpu_ms(base_native_ms: F32, ratio: F32) -> F32
+  base_native_ms / (ratio * ratio)
+end
+
+def test_preset_ratios_and_hints() -> Void
+  t.assert_eq_u64(drs.vdrs_abi_version().to_u64, 1, "abi version")
+  t.assert_eq_u64(drs.vdrs_min_dim().to_u64, 64, "min dim 64")
+  t.assert(approx_eq(drs.vdrs_preset_scale_factor(0), 1.0, 0.000001), "NativeAA 1.0")
+  t.assert(approx_eq(drs.vdrs_preset_scale_factor(1), 1.3, 0.000001), "UltraQuality 1.3")
+  t.assert(approx_eq(drs.vdrs_preset_scale_factor(2), 1.5, 0.000001), "Quality 1.5")
+  t.assert(approx_eq(drs.vdrs_preset_scale_factor(3), 1.7, 0.000001), "Balanced 1.7")
+  t.assert(approx_eq(drs.vdrs_preset_scale_factor(4), 2.0, 0.000001), "Performance 2.0")
+  t.assert(approx_eq(drs.vdrs_preset_scale_factor(5), 3.0, 0.000001), "UltraPerformance 3.0")
+  t.assert(approx_eq(drs.vdrs_preset_scale_factor(99), 1.0, 0.000001), "invalid preset fallback")
+
+  # Exact preset ratio -> preset hint round-trip
+  p: U32 = 0
+  while p < 6
+    r: F32 = drs.vdrs_preset_scale_factor(p)
+    t.assert_eq_u64(drs.vdrs_preset_for_ratio(r).to_u64, p.to_u64, "preset round-trip")
+    p += 1
+  end
+  nan_v: F32 = bitcast[F32](0x7FC00000.to_u32)
+  t.assert_eq_u64(drs.vdrs_preset_for_ratio(nan_v).to_u64, 0, "NaN preset hint fallback")
+end
+
+def test_even_clamped_extents_across_resolutions() -> Void
+  # 720p (1280x720)
+  check_even_extent(drs.vdrs_scaled_extent(1280, 720, 1.0), 1280, 720, 1280, 720)
+  check_even_extent(drs.vdrs_scaled_extent(1280, 720, 1.3), 1280, 720, 986, 554)
+  check_even_extent(drs.vdrs_scaled_extent(1280, 720, 1.5), 1280, 720, 854, 480)
+  check_even_extent(drs.vdrs_scaled_extent(1280, 720, 1.7), 1280, 720, 754, 424)
+  check_even_extent(drs.vdrs_scaled_extent(1280, 720, 2.0), 1280, 720, 640, 360)
+  check_even_extent(drs.vdrs_scaled_extent(1280, 720, 3.0), 1280, 720, 428, 240)
+
+  # 1080p (1920x1080) - exact Verglas parity
+  check_even_extent(drs.vdrs_scaled_extent(1920, 1080, 1.0), 1920, 1080, 1920, 1080)
+  check_even_extent(drs.vdrs_scaled_extent(1920, 1080, 1.3), 1920, 1080, 1478, 832)
+  check_even_extent(drs.vdrs_scaled_extent(1920, 1080, 1.5), 1920, 1080, 1280, 720)
+  check_even_extent(drs.vdrs_scaled_extent(1920, 1080, 1.7), 1920, 1080, 1130, 636)
+  check_even_extent(drs.vdrs_scaled_extent(1920, 1080, 2.0), 1920, 1080, 960, 540)
+  check_even_extent(drs.vdrs_scaled_extent(1920, 1080, 3.0), 1920, 1080, 640, 360)
+
+  # 1440p (2560x1440)
+  check_even_extent(drs.vdrs_scaled_extent(2560, 1440, 1.0), 2560, 1440, 2560, 1440)
+  check_even_extent(drs.vdrs_scaled_extent(2560, 1440, 1.3), 2560, 1440, 1970, 1108)
+  check_even_extent(drs.vdrs_scaled_extent(2560, 1440, 1.5), 2560, 1440, 1708, 960)
+  check_even_extent(drs.vdrs_scaled_extent(2560, 1440, 1.7), 2560, 1440, 1506, 848)
+  check_even_extent(drs.vdrs_scaled_extent(2560, 1440, 2.0), 2560, 1440, 1280, 720)
+  check_even_extent(drs.vdrs_scaled_extent(2560, 1440, 3.0), 2560, 1440, 854, 480)
+
+  # 4K (3840x2160)
+  check_even_extent(drs.vdrs_scaled_extent(3840, 2160, 1.0), 3840, 2160, 3840, 2160)
+  check_even_extent(drs.vdrs_scaled_extent(3840, 2160, 1.3), 3840, 2160, 2954, 1662)
+  check_even_extent(drs.vdrs_scaled_extent(3840, 2160, 1.5), 3840, 2160, 2560, 1440)
+  check_even_extent(drs.vdrs_scaled_extent(3840, 2160, 1.7), 3840, 2160, 2260, 1272)
+  check_even_extent(drs.vdrs_scaled_extent(3840, 2160, 2.0), 3840, 2160, 1920, 1080)
+  check_even_extent(drs.vdrs_scaled_extent(3840, 2160, 3.0), 3840, 2160, 1280, 720)
+
+  # Odd outputs, tiny outputs, and non-finite ratio guards
+  check_even_extent(drs.vdrs_scaled_extent(1365, 767, 1.0), 1365, 767, 1364, 766)
+  check_even_extent(drs.vdrs_scaled_extent(128, 96, 3.0), 128, 96, 64, 64)
+  check_even_extent(drs.vdrs_scaled_extent(32, 32, 1.0), 32, 32, 64, 64)
+  check_even_extent(drs.vdrs_scaled_extent(0, 0, 1.0), 0, 0, 64, 64)
+  nan_v: F32 = bitcast[F32](0x7FC00000.to_u32)
+  check_even_extent(drs.vdrs_scaled_extent(1920, 1080, nan_v), 1920, 1080, 1920, 1080)
+end
+
+def test_halton_phase_len_and_rcas_recommendation() -> Void
+  t.assert_eq_u64(drs.vdrs_halton_phase_len(1920, 1920).to_u64, 8, "NativeAA phases 8")
+  t.assert_eq_u64(drs.vdrs_halton_phase_len(1478, 1920).to_u64, 14, "UltraQuality phases 14")
+  t.assert_eq_u64(drs.vdrs_halton_phase_len(1280, 1920).to_u64, 18, "Quality phases 18")
+  t.assert_eq_u64(drs.vdrs_halton_phase_len(1130, 1920).to_u64, 23, "Balanced phases 23")
+  t.assert_eq_u64(drs.vdrs_halton_phase_len(960, 1920).to_u64, 32, "Performance phases 32")
+  t.assert_eq_u64(drs.vdrs_halton_phase_len(640, 1920).to_u64, 72, "UltraPerformance phases 72")
+  t.assert_eq_u64(drs.vdrs_halton_phase_len(64, 3840).to_u64, 128, "phase cap 128")
+  t.assert_eq_u64(drs.vdrs_halton_phase_len(0, 1920).to_u64, 8, "zero render_w fallback 8")
+  t.assert_eq_u64(drs.vdrs_halton_phase_len(1920, 0).to_u64, 8, "zero out_w fallback 8")
+
+  # RCAS sharpness rises monotonically with downscale ratio and stays gentle at 1.0x
+  s_naa: F32 = drs.vdrs_recommend_rcas_sharpness(1.0)
+  s_uq: F32 = drs.vdrs_recommend_rcas_sharpness(1.3)
+  s_q: F32 = drs.vdrs_recommend_rcas_sharpness(1.5)
+  s_bal: F32 = drs.vdrs_recommend_rcas_sharpness(1.7)
+  s_perf: F32 = drs.vdrs_recommend_rcas_sharpness(2.0)
+  s_up: F32 = drs.vdrs_recommend_rcas_sharpness(3.0)
+  t.assert(approx_eq(s_naa, 0.15, 0.0001), "gentle RCAS at 1.0x")
+  t.assert(s_naa < s_uq and s_uq < s_q and s_q < s_bal and s_bal < s_perf and s_perf < s_up, "RCAS monotonic")
+  t.assert(s_up <= 0.75 and s_up >= 0.70, "RCAS capped at 0.75")
+  nan_v: F32 = bitcast[F32](0x7FC00000.to_u32)
+  t.assert(approx_eq(drs.vdrs_recommend_rcas_sharpness(nan_v), s_naa, 0.0001), "RCAS NaN safe")
+  t.assert(approx_eq(drs.vdrs_recommend_rcas_sharpness(0.5), s_naa, 0.0001), "RCAS < 1.0 clamped")
+  t.assert(approx_eq(drs.vdrs_recommend_rcas_sharpness(9.0), 0.75, 0.0001), "RCAS > 3.0 clamped")
+end
+
+def check_convergence(target_fps: U32, out_w: U32, out_h: U32, base_native_ms: F32, max_ratio: F32) -> Void
+  cfg = drs.vdrs_default_config(target_fps)
+  cfg.max_scale_ratio = max_ratio
+  st = drs.VerglasDrsState.zero()
+  drs.vdrs_init(&st, &cfg, out_w, out_h)
+
+  # Converge over 180 simulated frames using quadratic pixel-cost model.
+  f: U32 = 0
+  while f < 180
+    ms: F32 = sim_gpu_ms(base_native_ms, st.current_ratio)
+    _ = drs.vdrs_step(&st, &cfg, ms, out_w, out_h)
+    f += 1
+  end
+
+  budget: F32 = drs.vdrs_budget_ms(target_fps)
+  target: F32 = drs.vdrs_target_ms(cfg)
+  final_ms: F32 = sim_gpu_ms(base_native_ms, st.current_ratio)
+  t.assert(final_ms <= budget, "converged gpu ms within frame budget")
+  t.assert(final_ms <= target * 1.04, "converged gpu ms near headroom target")
+  t.assert(final_ms >= target * 0.82, "converged gpu ms not over-downscaled")
+  t.assert(st.current_ratio >= cfg.min_scale_ratio and st.current_ratio <= cfg.max_scale_ratio, "ratio in bounds")
+  t.assert(st.render_w >= 64 and st.render_h >= 64, "render extent >= 64")
+  t.assert_eq_u64((st.render_w % 2).to_u64, 0, "render_w even")
+  t.assert_eq_u64((st.render_h % 2).to_u64, 0, "render_h even")
+  exp_phases: U32 = drs.vdrs_halton_phase_len(st.render_w, out_w)
+  t.assert_eq_u64(st.halton_phase_len.to_u64, exp_phases.to_u64, "halton_phase_len matches extent")
+
+  # Verify steady state does not pump over 120 additional frames.
+  resizes_before: U32 = st.resize_count
+  ratio_before: F32 = st.current_ratio
+  k: U32 = 0
+  while k < 120
+    ms: F32 = sim_gpu_ms(base_native_ms, st.current_ratio)
+    ch: Bool = drs.vdrs_step(&st, &cfg, ms, out_w, out_h)
+    t.assert(!ch, "zero pumping in steady state")
+    k += 1
+  end
+  t.assert_eq_u64(st.resize_count.to_u64, resizes_before.to_u64, "no extra resizes in steady state")
+  t.assert(approx_eq(st.current_ratio, ratio_before, 0.00001), "ratio locked in steady state")
+end
+
+def test_steady_state_convergence_60_90_120_144() -> Void
+  check_convergence(60, 1920, 1080, 26.0, 1.7)
+  check_convergence(90, 1920, 1080, 19.0, 1.7)
+  check_convergence(120, 1920, 1080, 14.5, 1.7)
+  check_convergence(144, 1920, 1080, 13.5, 1.7)
+
+  # Heavy 4K overload requiring UltraPerformance range (> 2.0x)
+  check_convergence(60, 3840, 2160, 62.0, 3.0)
+
+  # Overload beyond default 1.7x cap clamps cleanly at 1.7x
+  cfg = drs.vdrs_default_config(60)
+  st = drs.VerglasDrsState.zero()
+  drs.vdrs_init(&st, &cfg, 1920, 1080)
+  f: U32 = 0
+  while f < 80
+    _ = drs.vdrs_step(&st, &cfg, sim_gpu_ms(60.0, st.current_ratio), 1920, 1080)
+    f += 1
+  end
+  t.assert(approx_eq(st.current_ratio, 1.7, 0.0001), "ratio clamps at max_scale_ratio 1.7")
+  check_even_extent(
+    drs.VerglasDrsExtent { width: st.render_w, height: st.render_h },
+    1920, 1080, 1130, 636
+  )
+end
+
+def test_single_frame_hitch_rejection() -> Void
+  cfg = drs.vdrs_default_config(60)
+  st = drs.VerglasDrsState.zero()
+  drs.vdrs_init(&st, &cfg, 1920, 1080)
+
+  # Warm up at comfortable 60 fps load (13.5 ms)
+  i: U32 = 0
+  while i < 16
+    ch: Bool = drs.vdrs_step(&st, &cfg, 13.5, 1920, 1080)
+    t.assert(!ch, "warmup stays native")
+    i += 1
+  end
+  ema_before: F32 = st.ema_ms
+
+  # Inject a single 120 ms OS hitch
+  ch_hitch: Bool = drs.vdrs_step(&st, &cfg, 120.0, 1920, 1080)
+  t.assert(!ch_hitch, "120 ms hitch causes no drop")
+  t.assert_eq_u64(st.rejected_spikes.to_u64, 1, "120 ms hitch counted as rejected spike")
+  t.assert_eq_u64(st.render_w.to_u64, 1920, "width unchanged after 120 ms hitch")
+  t.assert_eq_u64(st.render_h.to_u64, 1080, "height unchanged after 120 ms hitch")
+  t.assert(approx_eq(st.current_ratio, 1.0, 0.00001), "ratio unchanged after 120 ms hitch")
+  t.assert(approx_eq(st.ema_ms, ema_before, 0.00001), "ema untouched after 120 ms hitch")
+
+  # Resume steady state; still no delayed drop
+  j: U32 = 0
+  while j < 20
+    ch_post: Bool = drs.vdrs_step(&st, &cfg, 13.5, 1920, 1080)
+    t.assert(!ch_post, "no delayed drop after single hitch")
+    j += 1
+  end
+  t.assert_eq_u64(st.resize_count.to_u64, 0, "zero resizes total after isolated hitch")
+
+  # Sub-threshold hitch (40 ms < spike_reject_ms 50 ms) at 144 fps is filtered by trimmed window
+  cfg144 = drs.vdrs_default_config(144)
+  st144 = drs.VerglasDrsState.zero()
+  drs.vdrs_init(&st144, &cfg144, 1920, 1080)
+  w: U32 = 0
+  while w < 12
+    _ = drs.vdrs_step(&st144, &cfg144, 5.8, 1920, 1080)
+    w += 1
+  end
+  ch_sub: Bool = drs.vdrs_step(&st144, &cfg144, 40.0, 1920, 1080)
+  t.assert(!ch_sub, "trimmed window drops isolated 40 ms spike")
+  t.assert(approx_eq(st144.ema_ms, 5.8, 0.001), "ema unpolluted by 40 ms trimmed spike")
+  t.assert_eq_u64(st144.resize_count.to_u64, 0, "no resize from trimmed spike")
+
+  # Sustained extreme overload (>= spike_reject_ms for 3+ frames) breaks through streak guard
+  cfg_s = drs.vdrs_default_config(60)
+  st_s = drs.VerglasDrsState.zero()
+  drs.vdrs_init(&st_s, &cfg_s, 1920, 1080)
+  dropped: Bool = false
+  s: U32 = 0
+  while s < 12
+    if drs.vdrs_step(&st_s, &cfg_s, 80.0, 1920, 1080)
+      dropped = true
+    end
+    s += 1
+  end
+  t.assert(dropped, "sustained severe overload still triggers DRS drop")
+  t.assert(st_s.current_ratio > 1.2, "ratio climbed under sustained severe stall")
+
+  # spike_reject_ms = 0 disables absolute rejection while trimmed window still suppresses single outlier
+  cfg_no = drs.vdrs_default_config(60)
+  cfg_no.spike_reject_ms = 0.0
+  st_no = drs.VerglasDrsState.zero()
+  drs.vdrs_init(&st_no, &cfg_no, 1920, 1080)
+  n: U32 = 0
+  while n < 10
+    _ = drs.vdrs_step(&st_no, &cfg_no, 13.5, 1920, 1080)
+    n += 1
+  end
+  _ = drs.vdrs_step(&st_no, &cfg_no, 120.0, 1920, 1080)
+  t.assert_eq_u64(st_no.rejected_spikes.to_u64, 0, "spike reject disabled")
+  t.assert_eq_u64(st_no.resize_count.to_u64, 0, "trimmed mean still prevents false drop")
+end
+
+def test_asymmetric_fast_down_slow_up_hysteresis() -> Void
+  cfg = drs.vdrs_default_config(60)
+  st = drs.VerglasDrsState.zero()
+  drs.vdrs_init(&st, &cfg, 1920, 1080)
+
+  # Warm up at comfortable 13.5 ms
+  i: U32 = 0
+  while i < 12
+    _ = drs.vdrs_step(&st, &cfg, 13.5, 1920, 1080)
+    i += 1
+  end
+
+  # Sustained overload: measure frames until first drop
+  frames_to_drop: U32 = 0
+  f: U32 = 1
+  while f <= 20
+    if drs.vdrs_step(&st, &cfg, 28.0, 1920, 1080)
+      frames_to_drop = f
+      break
+    end
+    f += 1
+  end
+  t.assert(frames_to_drop > 0 and frames_to_drop <= 6, "fast drop within 6 frames")
+  t.assert(st.current_ratio <= 1.251, "first drop respects down_step_max 0.25")
+  t.assert(st.current_ratio > 1.0, "ratio increased on drop")
+
+  # Drive further down to ~1.5x under sustained heavy load
+  k: U32 = 0
+  while k < 30
+    _ = drs.vdrs_step(&st, &cfg, sim_gpu_ms(32.0, st.current_ratio), 1920, 1080)
+    k += 1
+  end
+  peak_ratio: F32 = st.current_ratio
+  t.assert(peak_ratio >= 1.4, "DRS reached reduced resolution before recovery")
+
+  # Sudden return of headroom: measure frames until first climb
+  frames_to_climb: U32 = 0
+  prev_r: F32 = st.current_ratio
+  c: U32 = 1
+  while c <= 60
+    if drs.vdrs_step(&st, &cfg, 8.0, 1920, 1080)
+      frames_to_climb = c
+      t.assert(st.current_ratio < prev_r, "recovery decreased ratio")
+      t.assert((prev_r - st.current_ratio) <= cfg.up_step_max + 0.0001, "climb respects up_step_max 0.05")
+      break
+    end
+    c += 1
+  end
+  t.assert(frames_to_climb >= cfg.dwell_up_frames, "slow climb waits dwell_up_frames")
+  t.assert(frames_to_climb > frames_to_drop * 3, "asymmetric: climb much slower than drop")
+
+  # Verify monotonic climb back to 1.0x with zero downward reversals
+  last_r: F32 = st.current_ratio
+  m: U32 = 0
+  while m < 300
+    _ = drs.vdrs_step(&st, &cfg, 8.0, 1920, 1080)
+    t.assert(st.current_ratio <= last_r + 0.00001, "monotonic climb without pumping")
+    last_r = st.current_ratio
+    m += 1
+  end
+  t.assert(approx_eq(st.current_ratio, 1.0, 0.0001), "recovered cleanly to 1.0x")
+end
+
+def test_disabled_mode_locks_native() -> Void
+  cfg = drs.vdrs_default_config(60)
+  st = drs.VerglasDrsState.zero()
+  drs.vdrs_init(&st, &cfg, 1920, 1080)
+
+  i: U32 = 0
+  while i < 30
+    _ = drs.vdrs_step(&st, &cfg, sim_gpu_ms(32.0, st.current_ratio), 1920, 1080)
+    i += 1
+  end
+  t.assert(st.current_ratio > 1.2, "DRS dropped before disable")
+
+  cfg.enabled = false
+  ch_dis: Bool = drs.vdrs_step(&st, &cfg, 40.0, 1920, 1080)
+  t.assert(ch_dis, "disabling snaps back to 1.0x with changed=true")
+  t.assert(approx_eq(st.current_ratio, 1.0, 0.00001), "disabled locks ratio at 1.0")
+  t.assert_eq_u64(st.render_w.to_u64, 1920, "disabled locks width")
+  t.assert_eq_u64(st.render_h.to_u64, 1080, "disabled locks height")
+  t.assert_eq_u64(st.preset_hint.to_u64, 0, "disabled preset_hint NativeAA")
+  t.assert_eq_u64(st.halton_phase_len.to_u64, 8, "disabled phase len 8")
+  t.assert(approx_eq(st.rcas_sharpness, 0.15, 0.0001), "disabled rcas gentle")
+
+  k: U32 = 0
+  while k < 60
+    ch: Bool = drs.vdrs_step(&st, &cfg, 40.0, 1920, 1080)
+    t.assert(!ch, "disabled stays locked under heavy load")
+    k += 1
+  end
+
+  # Output resize while disabled still clamps odd dims to even
+  ch_odd: Bool = drs.vdrs_step(&st, &cfg, 40.0, 1365, 767)
+  t.assert(ch_odd, "disabled output resize updates extent")
+  check_even_extent(
+    drs.VerglasDrsExtent { width: st.render_w, height: st.render_h },
+    1365, 767, 1364, 766
+  )
+end
+
+def test_nan_zero_and_null_safety() -> Void
+  nan_v: F32 = bitcast[F32](0x7FC00000.to_u32)
+  pinf_v: F32 = bitcast[F32](0x7F800000.to_u32)
+  ninf_v: F32 = bitcast[F32](0xFF800000.to_u32)
+
+  # Null safety
+  drs.vdrs_init(nil, nil, 1920, 1080)
+  drs.vdrs_reset(nil, nil, 1920, 1080)
+  t.assert(!drs.vdrs_step(nil, nil, 16.0, 1920, 1080), "null step returns false")
+
+  cfg = drs.vdrs_default_config(60)
+  st = drs.VerglasDrsState.zero()
+  drs.vdrs_init(&st, &cfg, 1920, 1080)
+  t.assert(!drs.vdrs_step(&st, nil, 16.0, 1920, 1080), "null cfg returns false")
+
+  # Cold invalid inputs
+  t.assert(!drs.vdrs_step(&st, &cfg, nan_v, 1920, 1080), "NaN ignored")
+  t.assert(!drs.vdrs_step(&st, &cfg, pinf_v, 1920, 1080), "+Inf ignored")
+  t.assert(!drs.vdrs_step(&st, &cfg, ninf_v, 1920, 1080), "-Inf ignored")
+  t.assert(!drs.vdrs_step(&st, &cfg, 0.0, 1920, 1080), "zero ms ignored")
+  t.assert(!drs.vdrs_step(&st, &cfg, -12.0, 1920, 1080), "negative ms ignored")
+  t.assert_eq_u64(st.window_count.to_u64, 0, "invalid samples did not enter window")
+  t.assert_eq_u64(st.dwell_down.to_u64, 0, "invalid samples did not touch dwell_down")
+  t.assert_eq_u64(st.dwell_up.to_u64, 0, "invalid samples did not touch dwell_up")
+  t.assert(is_finite_f32(st.current_ratio) and approx_eq(st.current_ratio, 1.0, 0.00001), "ratio stays 1.0")
+  t.assert(is_finite_f32(st.ema_ms), "ema stays finite")
+
+  # Invalid inputs after warmup preserve active state
+  w: U32 = 0
+  while w < 10
+    _ = drs.vdrs_step(&st, &cfg, 13.5, 1920, 1080)
+    w += 1
+  end
+  saved_ema: F32 = st.ema_ms
+  t.assert(!drs.vdrs_step(&st, &cfg, nan_v, 1920, 1080), "NaN ignored post-warmup")
+  t.assert(!drs.vdrs_step(&st, &cfg, 0.0, 1920, 1080), "0ms ignored post-warmup")
+  t.assert(approx_eq(st.ema_ms, saved_ema, 0.00001), "ema preserved across bad inputs")
+
+  # Degenerate config sanitization
+  bad = drs.VerglasDrsConfig {
+    target_fps: 0,
+    dwell_down_frames: 0,
+    dwell_up_frames: 0,
+    min_scale_ratio: nan_v,
+    max_scale_ratio: 0.2,
+    headroom_pct: nan_v,
+    down_step_max: -1.0,
+    up_step_max: nan_v,
+    spike_reject_ms: -5.0,
+    enabled: true,
+    pad0: 0,
+    pad1: 0,
+    pad2: 0
+  }
+  sc = drs.vdrs_sanitize_config(bad)
+  t.assert_eq_u64(sc.target_fps.to_u64, 60, "target_fps 0 -> 60")
+  t.assert_eq_u64(sc.dwell_down_frames.to_u64, 1, "dwell_down 0 -> 1")
+  t.assert_eq_u64(sc.dwell_up_frames.to_u64, 1, "dwell_up 0 -> 1")
+  t.assert(approx_eq(sc.min_scale_ratio, 1.0, 0.0001), "NaN min ratio -> 1.0")
+  t.assert(approx_eq(sc.max_scale_ratio, 1.0, 0.0001), "max ratio clamped >= min")
+  t.assert(approx_eq(sc.headroom_pct, 0.88, 0.0001), "NaN headroom -> 0.88")
+  t.assert(sc.down_step_max > 0.0, "negative down_step sanitized")
+  t.assert(sc.up_step_max > 0.0, "NaN up_step sanitized")
+  t.assert(approx_eq(sc.spike_reject_ms, 0.0, 0.0001), "negative spike_reject_ms -> 0")
+
+  # Dynamic output resize keeps even extents and updates halton_phase_len
+  drs.vdrs_reset(&st, &cfg, 1920, 1080)
+  i: U32 = 0
+  while i < 20
+    _ = drs.vdrs_step(&st, &cfg, sim_gpu_ms(26.0, st.current_ratio), 1920, 1080)
+    i += 1
+  end
+  ch_r: Bool = drs.vdrs_step(&st, &cfg, 13.0, 2560, 1440)
+  t.assert(ch_r, "dynamic output resize sets changed=true")
+  t.assert_eq_u64(st.output_w.to_u64, 2560, "output_w updated")
+  t.assert_eq_u64(st.output_h.to_u64, 1440, "output_h updated")
+  t.assert_eq_u64((st.render_w % 2).to_u64, 0, "resized render_w even")
+  t.assert_eq_u64((st.render_h % 2).to_u64, 0, "resized render_h even")
+  t.assert_eq_u64(st.halton_phase_len.to_u64, drs.vdrs_halton_phase_len(st.render_w, 2560).to_u64, "phase len updated on resize")
+end
