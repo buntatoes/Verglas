@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# verglas_bench: CPU throughput benchmark for Verglas core math across
+# 1080p, 1440p, and 4K Quality (1.5x) presets.
+#
+# Benchmarks actual exported functions from verglas.hln:
+#   - verglas_scaled_extent
+#   - verglas_jitter_offset
+#   - verglas_apply_jitter_mat4
+#   - verglas_reproject_uv
+#   - verglas_temporal_clamp_ycocg
+
+import "std/time" as tm
+import verglas
+
+extern "C" def c_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
+
+const bench_warmup_iters: U32 = 50000
+const bench_timed_iters: U32 = 1000000
+const bench_clamp_iters: U32 = 250000
+const bench_quality_preset: U32 = 2
+
+@[cfg(linux)]
+def platform_os() -> Ptr[U8]
+  "linux"
+end
+
+@[cfg(freebsd)]
+def platform_os() -> Ptr[U8]
+  "freebsd"
+end
+
+@[cfg(macos)]
+def platform_os() -> Ptr[U8]
+  "macos"
+end
+
+@[cfg(windows)]
+def platform_os() -> Ptr[U8]
+  "windows"
+end
+
+@[cfg(x86_64)]
+def platform_arch() -> Ptr[U8]
+  "x86_64"
+end
+
+@[cfg(aarch64)]
+def platform_arch() -> Ptr[U8]
+  "aarch64"
+end
+
+def report_platform() -> Void
+  c_printf("platform: %s %s\n", platform_os(), platform_arch())
+end
+
+def print_row(label: Ptr[U8], iters: U32, elapsed_ns: I64) -> Void
+  ns_f: F64 = elapsed_ns.to_f64
+  it_f: F64 = iters.to_f64
+  ns_per_call: F64 = ns_f / it_f
+  mcalls_per_s: F64 = 0.0
+  if ns_f > 0.0
+    mcalls_per_s = (it_f * 1000.0) / ns_f
+  end
+  c_printf("  %-28s %8u calls  %8.2f ns/call  %8.2f Mcalls/s\n", label, iters, ns_per_call, mcalls_per_s)
+end
+
+def bench_preset(preset_name: Ptr[U8], out_w: U32, out_h: U32, sink: Ptr[F64]) -> Void
+  ren: verglas.VerglasExtent = verglas.verglas_scaled_extent(out_w, out_h, bench_quality_preset)
+  c_printf("\n[%s] output=%ux%u render=%ux%u (Quality 1.5x)\n", preset_name, out_w, out_h, ren.width, ren.height)
+
+  acc: F64 = 0.0
+
+  # 1. verglas_scaled_extent
+  i: U32 = 0
+  while i < bench_warmup_iters
+    e: verglas.VerglasExtent = verglas.verglas_scaled_extent(out_w, out_h, i % 6)
+    acc = acc + e.width.to_f64
+    i += 1
+  end
+  t0: I64 = tm.monotonic_ns()
+  i = 0
+  while i < bench_timed_iters
+    e: verglas.VerglasExtent = verglas.verglas_scaled_extent(out_w, out_h, i % 6)
+    acc = acc + e.width.to_f64
+    i += 1
+  end
+  t1: I64 = tm.monotonic_ns()
+  print_row("verglas_scaled_extent", bench_timed_iters, t1 - t0)
+
+  # 2. verglas_jitter_offset
+  jx: F32 = 0.0
+  jy: F32 = 0.0
+  i = 0
+  while i < bench_warmup_iters
+    _ = verglas.verglas_jitter_offset(i, ren.width, ren.height, &jx, &jy)
+    acc = acc + jx.to_f64 + jy.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_timed_iters
+    _ = verglas.verglas_jitter_offset(i, ren.width, ren.height, &jx, &jy)
+    acc = acc + jx.to_f64 + jy.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  print_row("verglas_jitter_offset", bench_timed_iters, t1 - t0)
+
+  # 3. verglas_apply_jitter_mat4
+  proj = verglas.VerglasMat4.zero()
+  proj.m[0] = 1.81066
+  proj.m[5] = 2.41421
+  proj.m[10] = -1.0002
+  proj.m[11] = -1.0
+  proj.m[14] = -0.20002
+  i = 0
+  while i < bench_warmup_iters
+    verglas.verglas_apply_jitter_mat4(&proj, 0.25, -0.125, ren.width, ren.height)
+    acc = acc + proj.m[8].to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_timed_iters
+    verglas.verglas_apply_jitter_mat4(&proj, 0.25, -0.125, ren.width, ren.height)
+    acc = acc + proj.m[8].to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  print_row("verglas_apply_jitter_mat4", bench_timed_iters, t1 - t0)
+
+  # 4. verglas_reproject_uv
+  i = 0
+  while i < bench_warmup_iters
+    uv_x: F32 = (i & 1023).to_f32 * (1.0 / 1024.0)
+    uv_y: F32 = ((i >> 10) & 1023).to_f32 * (1.0 / 1024.0)
+    rr: verglas.VerglasReprojectResult = verglas.verglas_reproject_uv(
+      uv_x, uv_y, 0.002, -0.001, 1.0, 1.0, 0.5, 0.5
+    )
+    acc = acc + rr.prev_uv_x.to_f64 + rr.valid.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_timed_iters
+    uv_x: F32 = (i & 1023).to_f32 * (1.0 / 1024.0)
+    uv_y: F32 = ((i >> 10) & 1023).to_f32 * (1.0 / 1024.0)
+    rr: verglas.VerglasReprojectResult = verglas.verglas_reproject_uv(
+      uv_x, uv_y, 0.002, -0.001, 1.0, 1.0, 0.5, 0.5
+    )
+    acc = acc + rr.prev_uv_x.to_f64 + rr.valid.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  print_row("verglas_reproject_uv", bench_timed_iters, t1 - t0)
+
+  # 5. verglas_temporal_clamp_ycocg (9-sample 3x3 neighborhood)
+  samples = StaticArray[F32, 27].zero()
+  s: Usize = 0
+  while s < 9
+    base: F32 = 0.25 + s.to_f32 * 0.04
+    samples[s * 3 + 0] = base
+    samples[s * 3 + 1] = base * 0.85
+    samples[s * 3 + 2] = base * 0.65
+    s += 1
+  end
+  i = 0
+  while i < bench_warmup_iters
+    cr: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+      0.9, 0.4, 0.2, &samples[0], 9, 1.25, 12.0, 12.1, 0.05, 0.2
+    )
+    acc = acc + cr.r.to_f64 + cr.blend_weight.to_f64
+    i += 1
+  end
+  t0 = tm.monotonic_ns()
+  i = 0
+  while i < bench_clamp_iters
+    cr: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+      0.9, 0.4, 0.2, &samples[0], 9, 1.25, 12.0, 12.1, 0.05, 0.2
+    )
+    acc = acc + cr.r.to_f64 + cr.blend_weight.to_f64
+    i += 1
+  end
+  t1 = tm.monotonic_ns()
+  print_row("verglas_temporal_clamp_ycocg", bench_clamp_iters, t1 - t0)
+
+  sink[0] = sink[0] + acc
+end
+
+def main() -> I32
+  c_printf("verglas CPU throughput benchmark (H, -O2)\n")
+  report_platform()
+  c_printf("warmup=%u timed_fast=%u timed_clamp=%u\n", bench_warmup_iters, bench_timed_iters, bench_clamp_iters)
+  sink: F64 = 0.0
+  bench_preset("1080p", 1920, 1080, &sink)
+  bench_preset("1440p", 2560, 1440, &sink)
+  bench_preset("4K", 3840, 2160, &sink)
+  c_printf("\nchecksum: %.4f\n", sink)
+  0
+end

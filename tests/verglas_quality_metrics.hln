@@ -1,0 +1,642 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# verglas_quality_metrics: @[nogc] image-quality metrics library and
+# deterministic synthetic moving-scene generator for upscaling and
+# temporal anti-aliasing regression testing.
+#
+# Implements:
+# - MSE and PSNR (dB, capped at 100.0 dB for identical images)
+# - SSIM (Wang et al. 2004 luminance/contrast/structure formula, 8x8 windows)
+# - Ghosting residual error (mean absolute RGB error on disoccluded masks)
+# - Temporal flicker index (mean frame-to-frame luma delta on static masks)
+# - Synthetic moving-scene generator (sub-pixel checkerboard/edges, bright
+#   emissive highlight, translating box, and analytical ground-truth masks)
+
+const qm_psnr_cap_db: F32 = 100.0
+const qm_ssim_k1: F64 = 0.01
+const qm_ssim_k2: F64 = 0.03
+const qm_ssim_window_default: U32 = 8
+
+@[repr(C)]
+struct QmRgb
+  r: F32
+  g: F32
+  b: F32
+end
+
+@[repr(C)]
+struct QmSsimComponents
+  luma: F32
+  contrast: F32
+  structure: F32
+  ssim: F32
+end
+
+# ---------------------------------------------------------------------------
+# Pure IEEE-754 math helpers (no libm dependency)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def qm_abs_f32(x: F32) -> F32
+  bitcast[F32](bitcast[U32](x) & 0x7FFFFFFF.to_u32)
+end
+
+@[nogc]
+def qm_abs_f64(x: F64) -> F64
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+@[nogc]
+def qm_clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+@[nogc]
+def qm_clamp_i32(x: I32, lo: I32, hi: I32) -> I32
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+@[nogc]
+def qm_isfinite_f64(x: F64) -> Bool
+  (bitcast[U64](x) & 0x7FF0000000000000.to_u64) != 0x7FF0000000000000.to_u64
+end
+
+@[nogc]
+def qm_sqrt_f64(x: F64) -> F64
+  if !qm_isfinite_f64(x) or x <= 0.0
+    return 0.0
+  end
+  bits: U64 = bitcast[U64](x)
+  g: F64 = bitcast[F64]((bits >> 1) + 0x1FF8000000000000.to_u64)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g
+end
+
+@[nogc]
+def qm_ln_f64(x: F64) -> F64
+  if x <= 0.0 or !qm_isfinite_f64(x)
+    return 0.0
+  end
+  bits: U64 = bitcast[U64](x)
+  exp: I64 = ((bits >> 52) & 0x7FF.to_u64).to_i64 - 1023
+  mant_bits: U64 = (bits & 0x000FFFFFFFFFFFFF.to_u64) | 0x3FF0000000000000.to_u64
+  m: F64 = bitcast[F64](mant_bits)
+  if m > 1.41421356237309504880
+    m = m * 0.5
+    exp = exp + 1
+  end
+  u: F64 = (m - 1.0) / (m + 1.0)
+  u2: F64 = u * u
+  p: F64 = 1.0 / 15.0
+  p = 1.0 / 13.0 + u2 * p
+  p = 1.0 / 11.0 + u2 * p
+  p = 1.0 / 9.0 + u2 * p
+  p = 1.0 / 7.0 + u2 * p
+  p = 1.0 / 5.0 + u2 * p
+  p = 1.0 / 3.0 + u2 * p
+  p = 1.0 + u2 * p
+  exp.to_f64 * 0.69314718055994530942 + 2.0 * u * p
+end
+
+@[nogc]
+def qm_log10_f64(x: F64) -> F64
+  qm_ln_f64(x) * 0.43429448190325182765
+end
+
+@[nogc]
+def qm_floor_f32(x: F32) -> F32
+  i: I32 = x.to_i32
+  f: F32 = i.to_f32
+  if f > x
+    return f - 1.0
+  end
+  f
+end
+
+@[nogc]
+def qm_luma(r: F32, g: F32, b: F32) -> F32
+  0.2126 * r + 0.7152 * g + 0.0722 * b
+end
+
+# ---------------------------------------------------------------------------
+# Mean Squared Error & Peak Signal-to-Noise Ratio (dB)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def qm_mse(ref_rgb: Ptr[F32]?, test_rgb: Ptr[F32]?, width: U32, height: U32) -> F32
+  if ref_rgb == nil or test_rgb == nil or width == 0 or height == 0
+    return 0.0
+  end
+  total_samples: Usize = width.to_usize * height.to_usize * 3
+  sum_sq: F64 = 0.0
+  i: Usize = 0
+  while i < total_samples
+    d: F64 = ref_rgb[i].to_f64 - test_rgb[i].to_f64
+    sum_sq = sum_sq + d * d
+    i += 1
+  end
+  (sum_sq / total_samples.to_f64).to_f32
+end
+
+@[nogc]
+def qm_psnr_cap() -> F32
+  qm_psnr_cap_db
+end
+
+@[nogc]
+def qm_psnr_db(
+  ref_rgb: Ptr[F32]?,
+  test_rgb: Ptr[F32]?,
+  width: U32,
+  height: U32,
+  peak: F32
+) -> F32
+  if ref_rgb == nil or test_rgb == nil or width == 0 or height == 0 or peak <= 0.0
+    return 0.0
+  end
+  mse: F64 = qm_mse(ref_rgb, test_rgb, width, height).to_f64
+  if mse <= 0.0
+    return qm_psnr_cap_db
+  end
+  p: F64 = peak.to_f64
+  db: F64 = 10.0 * qm_log10_f64((p * p) / mse)
+  if db > qm_psnr_cap_db.to_f64
+    return qm_psnr_cap_db
+  end
+  db.to_f32
+end
+
+# ---------------------------------------------------------------------------
+# Structural Similarity Index (Wang et al. 2004, luminance/contrast/structure)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def qm_ssim_window(
+  ref_rgb: Ptr[F32]?,
+  test_rgb: Ptr[F32]?,
+  width: U32,
+  height: U32,
+  x0: U32,
+  y0: U32,
+  win_w: U32,
+  win_h: U32,
+  dynamic_range: F32
+) -> QmSsimComponents
+  if ref_rgb == nil or test_rgb == nil or win_w == 0 or win_h == 0 or dynamic_range <= 0.0
+    return QmSsimComponents { luma: 0.0, contrast: 0.0, structure: 0.0, ssim: 0.0 }
+  end
+  count: U32 = win_w * win_h
+  n: F64 = count.to_f64
+  sum_x: F64 = 0.0
+  sum_y: F64 = 0.0
+  sum_xx: F64 = 0.0
+  sum_yy: F64 = 0.0
+  sum_xy: F64 = 0.0
+
+  wy: U32 = 0
+  while wy < win_h
+    py: U32 = y0 + wy
+    if py >= height
+      py = height - 1
+    end
+    row_base: Usize = py.to_usize * width.to_usize
+    wx: U32 = 0
+    while wx < win_w
+      px: U32 = x0 + wx
+      if px >= width
+        px = width - 1
+      end
+      off: Usize = (row_base + px.to_usize) * 3
+      lx: F64 = qm_luma(ref_rgb[off], ref_rgb[off + 1], ref_rgb[off + 2]).to_f64
+      ly: F64 = qm_luma(test_rgb[off], test_rgb[off + 1], test_rgb[off + 2]).to_f64
+      sum_x = sum_x + lx
+      sum_y = sum_y + ly
+      sum_xx = sum_xx + lx * lx
+      sum_yy = sum_yy + ly * ly
+      sum_xy = sum_xy + lx * ly
+      wx += 1
+    end
+    wy += 1
+  end
+
+  mu_x: F64 = sum_x / n
+  mu_y: F64 = sum_y / n
+  var_denom: F64 = n
+  if count > 1
+    var_denom = (count - 1).to_f64
+  end
+  var_x: F64 = (sum_xx - n * mu_x * mu_x) / var_denom
+  var_y: F64 = (sum_yy - n * mu_y * mu_y) / var_denom
+  cov_xy: F64 = (sum_xy - n * mu_x * mu_y) / var_denom
+  if var_x < 0.0
+    var_x = 0.0
+  end
+  if var_y < 0.0
+    var_y = 0.0
+  end
+
+  sig_x: F64 = qm_sqrt_f64(var_x)
+  sig_y: F64 = qm_sqrt_f64(var_y)
+  l_range: F64 = dynamic_range.to_f64
+  c1: F64 = (qm_ssim_k1 * l_range) * (qm_ssim_k1 * l_range)
+  c2: F64 = (qm_ssim_k2 * l_range) * (qm_ssim_k2 * l_range)
+  c3: F64 = c2 * 0.5
+
+  lum: F64 = (2.0 * mu_x * mu_y + c1) / (mu_x * mu_x + mu_y * mu_y + c1)
+  con: F64 = (2.0 * sig_x * sig_y + c2) / (var_x + var_y + c2)
+  str_val: F64 = (cov_xy + c3) / (sig_x * sig_y + c3)
+  ssim_val: F64 = ((2.0 * mu_x * mu_y + c1) * (2.0 * cov_xy + c2)) / ((mu_x * mu_x + mu_y * mu_y + c1) * (var_x + var_y + c2))
+
+  QmSsimComponents {
+    luma: lum.to_f32,
+    contrast: con.to_f32,
+    structure: str_val.to_f32,
+    ssim: ssim_val.to_f32
+  }
+end
+
+@[nogc]
+def qm_ssim_full(
+  ref_rgb: Ptr[F32]?,
+  test_rgb: Ptr[F32]?,
+  width: U32,
+  height: U32,
+  dynamic_range: F32
+) -> QmSsimComponents
+  if ref_rgb == nil or test_rgb == nil or width == 0 or height == 0 or dynamic_range <= 0.0
+    return QmSsimComponents { luma: 0.0, contrast: 0.0, structure: 0.0, ssim: 0.0 }
+  end
+  win: U32 = qm_ssim_window_default
+  if width < win or height < win
+    return qm_ssim_window(ref_rgb, test_rgb, width, height, 0, 0, width, height, dynamic_range)
+  end
+
+  blocks_x: U32 = width / win
+  blocks_y: U32 = height / win
+  sum_l: F64 = 0.0
+  sum_c: F64 = 0.0
+  sum_s: F64 = 0.0
+  sum_ssim: F64 = 0.0
+  total_blocks: U32 = 0
+
+  by: U32 = 0
+  while by < blocks_y
+    bx: U32 = 0
+    while bx < blocks_x
+      comp: QmSsimComponents = qm_ssim_window(
+        ref_rgb, test_rgb, width, height, bx * win, by * win, win, win, dynamic_range
+      )
+      sum_l = sum_l + comp.luma.to_f64
+      sum_c = sum_c + comp.contrast.to_f64
+      sum_s = sum_s + comp.structure.to_f64
+      sum_ssim = sum_ssim + comp.ssim.to_f64
+      total_blocks += 1
+      bx += 1
+    end
+    by += 1
+  end
+
+  inv: F64 = 1.0 / total_blocks.to_f64
+  QmSsimComponents {
+    luma: (sum_l * inv).to_f32,
+    contrast: (sum_c * inv).to_f32,
+    structure: (sum_s * inv).to_f32,
+    ssim: (sum_ssim * inv).to_f32
+  }
+end
+
+@[nogc]
+def qm_ssim(
+  ref_rgb: Ptr[F32]?,
+  test_rgb: Ptr[F32]?,
+  width: U32,
+  height: U32,
+  dynamic_range: F32
+) -> F32
+  qm_ssim_full(ref_rgb, test_rgb, width, height, dynamic_range).ssim
+end
+
+# ---------------------------------------------------------------------------
+# Ghosting residual error & temporal flicker index
+# ---------------------------------------------------------------------------
+
+# Mean absolute RGB error across masked disoccluded pixels (disocc_mask[p] != 0).
+@[nogc]
+def qm_ghosting_residual(
+  ref_rgb: Ptr[F32]?,
+  test_rgb: Ptr[F32]?,
+  disocc_mask: Ptr[U8]?,
+  width: U32,
+  height: U32
+) -> F32
+  if ref_rgb == nil or test_rgb == nil or disocc_mask == nil or width == 0 or height == 0
+    return 0.0
+  end
+  pixels: Usize = width.to_usize * height.to_usize
+  sum_err: F64 = 0.0
+  masked_count: Usize = 0
+  p: Usize = 0
+  while p < pixels
+    if disocc_mask[p] != 0
+      off: Usize = p * 3
+      er: F32 = qm_abs_f32(ref_rgb[off + 0] - test_rgb[off + 0])
+      eg: F32 = qm_abs_f32(ref_rgb[off + 1] - test_rgb[off + 1])
+      eb: F32 = qm_abs_f32(ref_rgb[off + 2] - test_rgb[off + 2])
+      sum_err = sum_err + (er + eg + eb).to_f64 * (1.0 / 3.0)
+      masked_count += 1
+    end
+    p += 1
+  end
+  if masked_count == 0
+    return 0.0
+  end
+  (sum_err / masked_count.to_f64).to_f32
+end
+
+# Mean absolute frame-to-frame luma oscillation on static pixels (static_mask[p] != 0).
+@[nogc]
+def qm_temporal_flicker(
+  prev_rgb: Ptr[F32]?,
+  curr_rgb: Ptr[F32]?,
+  static_mask: Ptr[U8]?,
+  width: U32,
+  height: U32
+) -> F32
+  if prev_rgb == nil or curr_rgb == nil or static_mask == nil or width == 0 or height == 0
+    return 0.0
+  end
+  pixels: Usize = width.to_usize * height.to_usize
+  sum_delta: F64 = 0.0
+  static_count: Usize = 0
+  p: Usize = 0
+  while p < pixels
+    if static_mask[p] != 0
+      off: Usize = p * 3
+      l_prev: F32 = qm_luma(prev_rgb[off + 0], prev_rgb[off + 1], prev_rgb[off + 2])
+      l_curr: F32 = qm_luma(curr_rgb[off + 0], curr_rgb[off + 1], curr_rgb[off + 2])
+      sum_delta = sum_delta + qm_abs_f32(l_curr - l_prev).to_f64
+      static_count += 1
+    end
+    p += 1
+  end
+  if static_count == 0
+    return 0.0
+  end
+  (sum_delta / static_count.to_f64).to_f32
+end
+
+# ---------------------------------------------------------------------------
+# Deterministic image distortion helpers (blur / shift / bilinear sample)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def qm_sample_bilinear(src_rgb: Ptr[F32], width: U32, height: U32, fx: F32, fy: F32) -> QmRgb
+  cx: F32 = qm_clamp_f32(fx, 0.0, (width - 1).to_f32)
+  cy: F32 = qm_clamp_f32(fy, 0.0, (height - 1).to_f32)
+  x0: I32 = qm_floor_f32(cx).to_i32
+  y0: I32 = qm_floor_f32(cy).to_i32
+  x1: I32 = qm_clamp_i32(x0 + 1, 0, width.to_i32 - 1)
+  y1: I32 = qm_clamp_i32(y0 + 1, 0, height.to_i32 - 1)
+  tx: F32 = cx - x0.to_f32
+  ty: F32 = cy - y0.to_f32
+
+  o00: Usize = (y0.to_usize * width.to_usize + x0.to_usize) * 3
+  o10: Usize = (y0.to_usize * width.to_usize + x1.to_usize) * 3
+  o01: Usize = (y1.to_usize * width.to_usize + x0.to_usize) * 3
+  o11: Usize = (y1.to_usize * width.to_usize + x1.to_usize) * 3
+
+  w00: F32 = (1.0 - tx) * (1.0 - ty)
+  w10: F32 = tx * (1.0 - ty)
+  w01: F32 = (1.0 - tx) * ty
+  w11: F32 = tx * ty
+
+  QmRgb {
+    r: src_rgb[o00 + 0] * w00 + src_rgb[o10 + 0] * w10 + src_rgb[o01 + 0] * w01 + src_rgb[o11 + 0] * w11,
+    g: src_rgb[o00 + 1] * w00 + src_rgb[o10 + 1] * w10 + src_rgb[o01 + 1] * w01 + src_rgb[o11 + 1] * w11,
+    b: src_rgb[o00 + 2] * w00 + src_rgb[o10 + 2] * w10 + src_rgb[o01 + 2] * w01 + src_rgb[o11 + 2] * w11
+  }
+end
+
+@[nogc]
+def qm_box_blur_3x3(src_rgb: Ptr[F32]?, dst_rgb: Ptr[F32]?, width: U32, height: U32) -> Void
+  if src_rgb == nil or dst_rgb == nil or width == 0 or height == 0
+    return
+  end
+  w_i: I32 = width.to_i32
+  h_i: I32 = height.to_i32
+  y: I32 = 0
+  while y < h_i
+    x: I32 = 0
+    while x < w_i
+      sr: F32 = 0.0
+      sg: F32 = 0.0
+      sb: F32 = 0.0
+      ky: I32 = -1
+      while ky <= 1
+        sy: I32 = qm_clamp_i32(y + ky, 0, h_i - 1)
+        kx: I32 = -1
+        while kx <= 1
+          sx: I32 = qm_clamp_i32(x + kx, 0, w_i - 1)
+          soff: Usize = (sy.to_usize * width.to_usize + sx.to_usize) * 3
+          sr = sr + src_rgb[soff + 0]
+          sg = sg + src_rgb[soff + 1]
+          sb = sb + src_rgb[soff + 2]
+          kx += 1
+        end
+        ky += 1
+      end
+      doff: Usize = (y.to_usize * width.to_usize + x.to_usize) * 3
+      inv9: F32 = 1.0 / 9.0
+      dst_rgb[doff + 0] = sr * inv9
+      dst_rgb[doff + 1] = sg * inv9
+      dst_rgb[doff + 2] = sb * inv9
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def qm_shift_frame_int(
+  src_rgb: Ptr[F32]?,
+  dst_rgb: Ptr[F32]?,
+  width: U32,
+  height: U32,
+  dx: I32,
+  dy: I32
+) -> Void
+  if src_rgb == nil or dst_rgb == nil or width == 0 or height == 0
+    return
+  end
+  w_i: I32 = width.to_i32
+  h_i: I32 = height.to_i32
+  y: I32 = 0
+  while y < h_i
+    sy: I32 = qm_clamp_i32(y - dy, 0, h_i - 1)
+    x: I32 = 0
+    while x < w_i
+      sx: I32 = qm_clamp_i32(x - dx, 0, w_i - 1)
+      soff: Usize = (sy.to_usize * width.to_usize + sx.to_usize) * 3
+      doff: Usize = (y.to_usize * width.to_usize + x.to_usize) * 3
+      dst_rgb[doff + 0] = src_rgb[soff + 0]
+      dst_rgb[doff + 1] = src_rgb[soff + 1]
+      dst_rgb[doff + 2] = src_rgb[soff + 2]
+      x += 1
+    end
+    y += 1
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Synthetic moving-scene generator (zero external assets)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def qm_point_in_box(px: F32, py: F32, bx: F32, by: F32, bw: F32, bh: F32) -> Bool
+  px >= bx and px < bx + bw and py >= by and py < by + bh
+end
+
+# Renders a deterministic scene with:
+# - Sub-pixel checkerboard and sharp diagonal edge on the background
+# - Translating solid box with foreground depth (10.0 vs background 50.0)
+# - Bright HDR emissive highlight (peak 4.0, 2.5, 0.8) carried by the box
+# - Analytical disocclusion mask (newly uncovered background)
+# - Analytical static mask (background visible in both frames)
+@[nogc]
+def qm_render_synthetic_scene(
+  dst_rgb: Ptr[F32]?,
+  dst_depth: Ptr[F32]?,
+  dst_disocc_mask: Ptr[U8]?,
+  dst_static_mask: Ptr[U8]?,
+  width: U32,
+  height: U32,
+  jx: F32,
+  jy: F32,
+  box_x: F32,
+  box_y: F32,
+  box_w: F32,
+  box_h: F32,
+  prev_box_x: F32,
+  prev_box_y: F32,
+  checker_px: F32,
+  hdr_emissive_scale: F32
+) -> Void
+  if dst_rgb == nil or width == 0 or height == 0
+    return
+  end
+  cell: F32 = checker_px
+  if cell < 1.0
+    cell = 4.0
+  end
+  emit_cx: F32 = box_x + box_w * 0.72
+  emit_cy: F32 = box_y + box_h * 0.30
+  emit_rad: F32 = 2.0
+
+  y: U32 = 0
+  while y < height
+    x: U32 = 0
+    while x < width
+      sx: F32 = x.to_f32 + 0.5 + jx
+      sy: F32 = y.to_f32 + 0.5 + jy
+
+      in_curr_box: Bool = qm_point_in_box(sx, sy, box_x, box_y, box_w, box_h)
+      in_prev_box: Bool = qm_point_in_box(x.to_f32 + 0.5, y.to_f32 + 0.5, prev_box_x, prev_box_y, box_w, box_h)
+
+      r: F32 = 0.0
+      g: F32 = 0.0
+      b: F32 = 0.0
+      depth: F32 = 50.0
+      disocc: U8 = 0
+      is_static: U8 = 0
+
+      if in_curr_box
+        # Translating box with interior high-frequency stripe + bright emissive highlight.
+        local_x: F32 = sx - box_x
+        stripe: I32 = qm_floor_f32(local_x * 0.5).to_i32 & 1
+        if stripe == 0
+          r = 0.20
+          g = 0.45
+          b = 0.80
+        else
+          r = 0.12
+          g = 0.28
+          b = 0.58
+        end
+        dx_e: F32 = sx - emit_cx
+        dy_e: F32 = sy - emit_cy
+        dist2: F32 = dx_e * dx_e + dy_e * dy_e
+        if dist2 <= emit_rad * emit_rad
+          falloff: F32 = 1.0 - dist2 / (emit_rad * emit_rad + 0.001)
+          em: F32 = hdr_emissive_scale * (0.35 + 0.65 * falloff)
+          r = r + 4.0 * em
+          g = g + 2.5 * em
+          b = b + 0.8 * em
+        end
+        depth = 10.0
+      else
+        # Sub-pixel checkerboard background with sharp diagonal edge.
+        cx_i: I32 = qm_floor_f32(sx / cell).to_i32
+        cy_i: I32 = qm_floor_f32(sy / cell).to_i32
+        chk: I32 = (cx_i + cy_i) & 1
+        if chk == 0
+          r = 0.16
+          g = 0.18
+          b = 0.22
+        else
+          r = 0.62
+          g = 0.64
+          b = 0.68
+        end
+        # Diagonal hard edge crossing the scene.
+        diag: F32 = sx - sy * 1.15
+        if diag > 4.0
+          r = r * 0.72 + 0.14
+          g = g * 0.72 + 0.08
+          b = b * 0.72 + 0.04
+        end
+        if in_prev_box
+          disocc = 1
+        else
+          is_static = 1
+        end
+      end
+
+      p: Usize = y.to_usize * width.to_usize + x.to_usize
+      off: Usize = p * 3
+      dst_rgb[off + 0] = r
+      dst_rgb[off + 1] = g
+      dst_rgb[off + 2] = b
+      if dst_depth != nil
+        dst_depth[p] = depth
+      end
+      if dst_disocc_mask != nil
+        dst_disocc_mask[p] = disocc
+      end
+      if dst_static_mask != nil
+        dst_static_mask[p] = is_static
+      end
+      x += 1
+    end
+    y += 1
+  end
+end

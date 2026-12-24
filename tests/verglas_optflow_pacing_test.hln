@@ -1,0 +1,286 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+
+import "std/test" as t
+import verglas_optflow as vof
+import verglas_pacing as vpc
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+def approx_eq(a: F32, b: F32, eps: F32) -> Bool
+  abs_f32(a - b) <= eps
+end
+
+def test_optflow_abi_and_bindings() -> Void
+  t.assert_eq_u64(sizeof[vof.VerglasOptFlowExtent]().to_u64, 8, "extent 8B")
+  t.assert_eq_u64(sizeof[vof.VerglasOptFlowDispatch]().to_u64, 12, "dispatch 12B")
+  t.assert_eq_u64(sizeof[vof.VerglasOptFlowPush]().to_u64, 48, "optflow push 48B")
+  t.assert_eq_u64(sizeof[vof.VerglasDepthDilatePush]().to_u64, 48, "depth dilate push 48B")
+  t.assert_eq_u64(sizeof[vof.VerglasOptFlowFallbackResult]().to_u64, 20, "fallback result 20B")
+
+  t.assert_eq_u64(vof.vof_optflow_push_bytes().to_u64, 48, "push getter 48B")
+  t.assert_eq_u64(vof.vof_depth_dilate_push_bytes().to_u64, 48, "dilate push getter 48B")
+  t.assert_eq_u64(vof.vof_optflow_descriptor_count().to_u64, 4, "optflow 4 bindings")
+  t.assert_eq_u64(vof.vof_depth_dilate_descriptor_count().to_u64, 4, "dilate 4 bindings")
+  t.assert_eq_u64(vof.vof_bind_prev_luma().to_u64, 0, "bind prev luma")
+  t.assert_eq_u64(vof.vof_bind_curr_luma().to_u64, 1, "bind curr luma")
+  t.assert_eq_u64(vof.vof_bind_coarse_flow().to_u64, 2, "bind coarse flow")
+  t.assert_eq_u64(vof.vof_bind_out_flow().to_u64, 3, "bind out flow")
+  t.assert_eq_u64(vof.vof_dilate_bind_depth().to_u64, 0, "dilate bind depth")
+  t.assert_eq_u64(vof.vof_dilate_bind_motion_vec().to_u64, 1, "dilate bind mv")
+  t.assert_eq_u64(vof.vof_dilate_bind_out_mv().to_u64, 2, "dilate bind out mv")
+  t.assert_eq_u64(vof.vof_dilate_bind_out_stability().to_u64, 3, "dilate bind stability")
+
+  t.assert_eq_u64(sizeof[vpc.VerglasPacerConfig]().to_u64, 48, "pacer config 48B")
+  t.assert_eq_u64(sizeof[vpc.VerglasPacerState]().to_u64, 64, "pacer state 64B")
+  t.assert_eq_u64(sizeof[vpc.VerglasPacerDecision]().to_u64, 40, "pacer decision 40B")
+  t.assert_eq_u64(sizeof[vpc.VerglasExposureCheck]().to_u64, 16, "exposure check 16B")
+end
+
+def test_pyramid_extents_and_dispatch() -> Void
+  l0: vof.VerglasOptFlowExtent = vof.vof_level_extent(1920, 1080, 0)
+  t.assert_eq_u64(l0.width.to_u64, 1920, "1080p L0 w")
+  t.assert_eq_u64(l0.height.to_u64, 1080, "1080p L0 h")
+
+  l1: vof.VerglasOptFlowExtent = vof.vof_level_extent(1920, 1080, 1)
+  t.assert_eq_u64(l1.width.to_u64, 960, "1080p L1 w")
+  t.assert_eq_u64(l1.height.to_u64, 540, "1080p L1 h")
+
+  l2: vof.VerglasOptFlowExtent = vof.vof_level_extent(1920, 1080, 2)
+  t.assert_eq_u64(l2.width.to_u64, 480, "1080p L2 w")
+  t.assert_eq_u64(l2.height.to_u64, 270, "1080p L2 h")
+
+  # Odd ceil-half halving
+  odd1: vof.VerglasOptFlowExtent = vof.vof_level_extent(1365, 767, 1)
+  t.assert_eq_u64(odd1.width.to_u64, 683, "odd ceil half w")
+  t.assert_eq_u64(odd1.height.to_u64, 384, "odd ceil half h")
+
+  # Zero dimensions clamp to 1x1
+  z0: vof.VerglasOptFlowExtent = vof.vof_level_extent(0, 0, 5)
+  t.assert_eq_u64(z0.width.to_u64, 1, "zero w clamps 1")
+  t.assert_eq_u64(z0.height.to_u64, 1, "zero h clamps 1")
+
+  # Recommended levels bounded to [1, 8]
+  lvls_1080: U32 = vof.vof_recommended_levels(1920, 1080, 64)
+  t.assert(lvls_1080 >= 5 and lvls_1080 <= 8, "1080p pyramid depth")
+  lvls_tiny: U32 = vof.vof_recommended_levels(16, 16, 32)
+  t.assert_eq_u64(lvls_tiny.to_u64, 1, "tiny image 1 level")
+
+  # Dispatch group ceiling
+  d: vof.VerglasOptFlowDispatch = vof.vof_dispatch_groups(1920, 1080)
+  t.assert_eq_u64(d.x.to_u64, 240, "1920 / 8 = 240")
+  t.assert_eq_u64(d.y.to_u64, 135, "1080 / 8 = 135")
+  t.assert_eq_u64(d.z.to_u64, 1, "dispatch z = 1")
+
+  d_zero: vof.VerglasOptFlowDispatch = vof.vof_dispatch_groups(0, 1080)
+  t.assert_eq_u64(d_zero.x.to_u64, 0, "zero dispatch x")
+  t.assert_eq_u64(d_zero.z.to_u64, 0, "zero dispatch z")
+end
+
+def test_push_builders_sanitization() -> Void
+  nan_f32: F32 = bitcast[F32](0x7FC00000.to_u32)
+  ofp: vof.VerglasOptFlowPush = vof.vof_build_optflow_push(
+    960, 540, nan_f32, 0.0, -1.0, 2.0, 99, 0, 0xFF.to_u32
+  )
+  t.assert_eq_u64(ofp.level_width.to_u64, 960, "ofp width")
+  t.assert(approx_eq(ofp.inv_level_width, 1.0 / 960.0, 0.000001), "ofp inv w")
+  t.assert(ofp.reg_lambda >= 0.0001, "ofp lambda sanitized")
+  t.assert(ofp.max_flow_px >= 1.0, "ofp max_flow clamped >= 1")
+  t.assert(ofp.grad_epsilon >= 0.00001, "ofp eps clamped")
+  t.assert(approx_eq(ofp.fb_weight, 1.0, 0.000001), "ofp fb_weight clamped <= 1")
+  t.assert_eq_u64(ofp.level.to_u64, 7, "ofp level clamped max-1")
+  t.assert_eq_u64(ofp.iterations.to_u64, 1, "ofp iterations >= 1")
+  t.assert_eq_u64(ofp.flags.to_u64, 7, "ofp flags masked to 3 bits")
+
+  ddp: vof.VerglasDepthDilatePush = vof.vof_build_depth_dilate_push(
+    1280, 720, 1.0, -1.0, 0.0, 0.01, 0.0, 9.0, 0xFF.to_u32
+  )
+  t.assert_eq_u64(ddp.render_width.to_u64, 1280, "ddp width")
+  t.assert(ddp.near_plane >= 0.0001, "ddp near sanitized")
+  t.assert(ddp.far_plane > ddp.near_plane, "ddp far > near")
+  t.assert(ddp.depth_edge_thresh >= 0.005, "ddp edge thresh clamped")
+  t.assert(approx_eq(ddp.thin_boost, 4.0, 0.000001), "ddp thin boost clamped <= 4")
+  t.assert_eq_u64(ddp.flags.to_u64, 3, "ddp flags masked to 2 bits")
+end
+
+def test_reinhard_weight_and_structure_confidence() -> Void
+  w_dark: F32 = vof.vof_reinhard_luma_weight(0.1, 0.1, 0.1)
+  w_mid: F32 = vof.vof_reinhard_luma_weight(1.0, 1.0, 1.0)
+  w_spark: F32 = vof.vof_reinhard_luma_weight(100.0, 100.0, 100.0)
+  t.assert(w_dark > w_mid, "dark weight > mid weight")
+  t.assert(w_mid > w_spark, "mid weight > spark weight")
+  t.assert(w_spark > 0.0 and w_spark < 0.02, "spark weight strongly compressed")
+
+  nan_f32: F32 = bitcast[F32](0x7FC00000.to_u32)
+  t.assert(approx_eq(vof.vof_reinhard_luma_weight(nan_f32, -5.0, 0.0), 1.0, 0.000001), "NaN/neg safe weight")
+
+  # Flat region (zero eigenvalues) -> 0 confidence
+  c_flat: F32 = vof.vof_structure_confidence(0.0, 0.0, 0.0, 0.001)
+  t.assert(approx_eq(c_flat, 0.0, 0.000001), "flat region zero conf")
+
+  # Straight edge (aperture problem: high eig_max, tiny eig_min) -> 0 confidence
+  c_edge: F32 = vof.vof_structure_confidence(0.0001, 1.0, 0.0, 0.001)
+  t.assert(c_edge < 0.05, "straight edge aperture low conf")
+
+  # Textured corner with low residual -> high confidence
+  c_corner: F32 = vof.vof_structure_confidence(0.05, 0.1, 0.01, 0.001)
+  t.assert(c_corner > 0.85, "corner low residual high conf")
+
+  # Same corner with large photometric residual -> low confidence
+  c_occ: F32 = vof.vof_structure_confidence(0.05, 0.1, 0.5, 0.001)
+  t.assert(c_occ < 0.05, "high residual drops conf")
+end
+
+def test_confidence_fallback_and_ui_exclusion() -> Void
+  # High-confidence flow uses warped sample
+  hi: vof.VerglasOptFlowFallbackResult = vof.vof_evaluate_fallback(
+    0.0, 0.0, 1.0,
+    1.0, 0.0, 0.0,
+    0.0, 1.0, 0.0,
+    0.5, 1.0, 0.0, 0.0
+  )
+  t.assert(approx_eq(hi.warp_mix, 1.0, 0.000001), "high conf full warp")
+  t.assert(approx_eq(hi.g, 1.0, 0.000001), "high conf returns warped green")
+  t.assert_eq_u64(hi.used_nearest.to_u64, 0, "high conf did not fallback")
+
+  # Low-confidence at t = 0.25 falls back to prev frame (blue)
+  lo_prev: vof.VerglasOptFlowFallbackResult = vof.vof_evaluate_fallback(
+    0.0, 0.0, 1.0,
+    1.0, 0.0, 0.0,
+    0.0, 1.0, 0.0,
+    0.25, 0.05, 0.5, 0.0
+  )
+  t.assert(approx_eq(lo_prev.warp_mix, 0.0, 0.000001), "low conf gates warp to 0")
+  t.assert(approx_eq(lo_prev.b, 1.0, 0.000001), "t<0.5 falls back to prev")
+  t.assert_eq_u64(lo_prev.used_nearest.to_u64, 1, "low conf used nearest")
+
+  # Low-confidence at t = 0.75 falls back to curr frame (red)
+  lo_curr: vof.VerglasOptFlowFallbackResult = vof.vof_evaluate_fallback(
+    0.0, 0.0, 1.0,
+    1.0, 0.0, 0.0,
+    0.0, 1.0, 0.0,
+    0.75, 0.05, 0.5, 0.0
+  )
+  t.assert(approx_eq(lo_curr.r, 1.0, 0.000001), "t>=0.5 falls back to curr")
+
+  # Reactive mask damps warp contribution
+  rx: vof.VerglasOptFlowFallbackResult = vof.vof_evaluate_fallback(
+    0.0, 0.0, 1.0,
+    1.0, 0.0, 0.0,
+    0.0, 1.0, 0.0,
+    0.75, 1.0, 0.0, 1.0
+  )
+  t.assert(approx_eq(rx.warp_mix, 0.15, 0.000001), "reactive 1.0 clamps warp to 0.15")
+
+  # UI exclusion mask preserves crisp UI
+  ui_on: vof.VerglasOptFlowFallbackResult = vof.vof_blend_ui_exclusion(
+    0.2, 0.2, 0.2,
+    1.0, 0.8, 0.0,
+    1.0, 0.0, 0
+  )
+  t.assert(approx_eq(ui_on.r, 1.0, 0.000001), "ui mask keeps ui r")
+  t.assert(approx_eq(ui_on.g, 0.8, 0.000001), "ui mask keeps ui g")
+  t.assert_eq_u64(ui_on.used_nearest.to_u64, 1, "ui mask flagged")
+
+  # Opt-in alpha mask off ignores alpha
+  ui_alpha_off: vof.VerglasOptFlowFallbackResult = vof.vof_blend_ui_exclusion(
+    0.2, 0.3, 0.4,
+    1.0, 1.0, 1.0,
+    0.0, 1.0, 0
+  )
+  t.assert(approx_eq(ui_alpha_off.r, 0.2, 0.000001), "alpha ignored when disabled")
+
+  # Opt-in alpha mask on blends crisp UI
+  ui_alpha_on: vof.VerglasOptFlowFallbackResult = vof.vof_blend_ui_exclusion(
+    0.2, 0.3, 0.4,
+    1.0, 1.0, 1.0,
+    0.0, 0.5, 1
+  )
+  t.assert(approx_eq(ui_alpha_on.r, 0.6, 0.000001), "alpha 0.5 blends ui halfway")
+end
+
+def test_frame_pacer_jitter_and_queue_cap() -> Void
+  cfg: vpc.VerglasPacerConfig = vpc.vpc_default_config(60, 2)
+  st: vpc.VerglasPacerState = vpc.vpc_init_state()
+  interval: U64 = cfg.target_interval_ns
+
+  # First frame anchors timeline
+  d0: vpc.VerglasPacerDecision = vpc.vpc_step_frame(&st, cfg, 1000000000, 0)
+  t.assert_eq_u64(d0.allow_submit.to_u64, 1, "first frame allowed")
+  t.assert_eq_u64(d0.drop_frame.to_u64, 0, "first frame not dropped")
+  t.assert_eq_u64(d0.reset_history.to_u64, 0, "first frame not backward")
+
+  # Small early arrival within tolerance snaps to ideal cadence
+  t1: U64 = 1000000000 + interval - 300000
+  d1: vpc.VerglasPacerDecision = vpc.vpc_step_frame(&st, cfg, t1, 1)
+  t.assert_eq_u64(d1.allow_submit.to_u64, 1, "second frame allowed")
+  t.assert_eq_u64(d1.sleep_ns, 300000, "snaps sleep to ideal cadence")
+  t.assert_eq_u64(d1.present_ns, 1000000000 + interval, "zero drift present_ns")
+  t.assert(d1.jitter_ns > 0, "jitter tracked")
+
+  # Queue cap (max_in_flight = 2) throttles & drops when queue full
+  d_cap: vpc.VerglasPacerDecision = vpc.vpc_step_frame(&st, cfg, t1 + interval, 2)
+  t.assert_eq_u64(d_cap.allow_submit.to_u64, 0, "queue cap blocks submit")
+  t.assert_eq_u64(d_cap.drop_frame.to_u64, 1, "queue cap drops frame")
+  t.assert_eq_u64(st.throttle_count.to_u64, 1, "throttle count incremented")
+  t.assert_eq_u64(st.dropped_frames.to_u64, 1, "dropped count incremented")
+
+  # Completing frames unblocks without underflow
+  rem: U32 = vpc.vpc_record_complete(&st, 5)
+  t.assert_eq_u64(rem.to_u64, 0, "record_complete clamps at 0")
+
+  # Major hitch re-anchors instead of bursting catchup frames
+  hitch_ts: U64 = t1 + interval * 10
+  d_hitch: vpc.VerglasPacerDecision = vpc.vpc_step_frame(&st, cfg, hitch_ts, 0)
+  t.assert_eq_u64(d_hitch.allow_submit.to_u64, 1, "post-hitch allowed")
+  t.assert_eq_u64(d_hitch.present_ns, hitch_ts, "post-hitch re-anchors to now")
+
+  # Backward timestamp triggers history reset cleanly
+  d_back: vpc.VerglasPacerDecision = vpc.vpc_step_frame(&st, cfg, hitch_ts - 5000000, 0)
+  t.assert_eq_u64(d_back.reset_history.to_u64, 1, "backward ts requests reset")
+end
+
+def test_exposure_reset_ratio_detector() -> Void
+  # Small drift does not reset
+  ok: vpc.VerglasExposureCheck = vpc.vpc_check_exposure_reset(1.0, 1.5, 2.5, 0.0001)
+  t.assert_eq_u64(ok.needs_reset.to_u64, 0, "1.5x exposure ok")
+  t.assert(approx_eq(ok.ratio, 1.5, 0.001), "ratio 1.5")
+  t.assert(approx_eq(ok.log2_delta_ev, 0.58496, 0.01), "EV delta ~0.585")
+
+  # Symmetric brightening jump (4x = +2 EV) resets
+  hi: vpc.VerglasExposureCheck = vpc.vpc_check_exposure_reset(1.0, 4.0, 2.5, 0.0001)
+  t.assert_eq_u64(hi.needs_reset.to_u64, 1, "4x brightening resets")
+  t.assert(approx_eq(hi.log2_delta_ev, 2.0, 0.005), "+2 EV")
+
+  # Symmetric darkening jump (0.25x = -2 EV) resets
+  lo: vpc.VerglasExposureCheck = vpc.vpc_check_exposure_reset(4.0, 1.0, 2.5, 0.0001)
+  t.assert_eq_u64(lo.needs_reset.to_u64, 1, "0.25x darkening resets")
+  t.assert(approx_eq(lo.log2_delta_ev, -2.0, 0.005), "-2 EV")
+
+  # Extreme ratio clamps cleanly to 16x
+  ext: vpc.VerglasExposureCheck = vpc.vpc_check_exposure_reset(1.0, 100.0, 2.5, 0.0001)
+  t.assert_eq_u64(ext.clamped.to_u64, 1, "extreme ratio clamped")
+  t.assert(approx_eq(ext.ratio, 16.0, 0.001), "clamped to 16.0")
+  t.assert_eq_u64(ext.needs_reset.to_u64, 1, "extreme ratio resets")
+
+  # NaN and zero exposure trigger safe reset
+  nan_f32: F32 = bitcast[F32](0x7FC00000.to_u32)
+  bad_nan: vpc.VerglasExposureCheck = vpc.vpc_check_exposure_reset(1.0, nan_f32, 2.5, 0.0001)
+  t.assert_eq_u64(bad_nan.needs_reset.to_u64, 1, "NaN exposure resets")
+  bad_zero: vpc.VerglasExposureCheck = vpc.vpc_check_exposure_reset(1.0, 0.0, 2.5, 0.0001)
+  t.assert_eq_u64(bad_zero.needs_reset.to_u64, 1, "zero exposure resets")
+
+  # Stateful step updates prev_pre_exposure and reset_count
+  cfg: vpc.VerglasPacerConfig = vpc.vpc_default_config(60, 2)
+  st: vpc.VerglasPacerState = vpc.vpc_init_state()
+  c1: vpc.VerglasExposureCheck = vpc.vpc_step_exposure(&st, cfg, 1.2)
+  t.assert_eq_u64(c1.needs_reset.to_u64, 0, "step 1.2 no reset")
+  c2: vpc.VerglasExposureCheck = vpc.vpc_step_exposure(&st, cfg, 6.0)
+  t.assert_eq_u64(c2.needs_reset.to_u64, 1, "step 6.0 resets")
+  t.assert_eq_u64(st.reset_count.to_u64, 1, "state reset_count = 1")
+end

@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Automated visual-quality regression harness for Verglas.
+# Tests PSNR/SSIM/ghosting/flicker metric identities and monotonicity alongside
+# synthetic moving-scene checks for Halton jitter, YCoCg clamping, RCAS
+# sharpness curves, depth/reprojection, and DRS controller adaptation.
+
+import "std/test" as t
+import verglas
+import verglas_drs as drs
+import verglas_quality_metrics as qm
+
+const harness_w: U32 = 32
+const harness_h: U32 = 32
+const harness_pixels: Usize = 1024
+const harness_rgb_len: Usize = 3072
+
+def h_abs_f32(x: F32) -> F32
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+def h_approx_eq(a: F32, b: F32, eps: F32) -> Bool
+  h_abs_f32(a - b) <= eps
+end
+
+def h_isfinite_f32(x: F32) -> Bool
+  (bitcast[U32](x) & 0x7F800000.to_u32) != 0x7F800000.to_u32
+end
+
+def test_metric_identities_identical_images() -> Void
+  img = StaticArray[F32, 3072].zero()
+  depth = StaticArray[F32, 1024].zero()
+  disocc = StaticArray[U8, 1024].zero()
+  stat = StaticArray[U8, 1024].zero()
+
+  qm.qm_render_synthetic_scene(
+    &img[0], &depth[0], &disocc[0], &stat[0],
+    harness_w, harness_h, 0.0, 0.0,
+    10.0, 8.0, 10.0, 10.0,
+    6.0, 8.0,
+    4.0, 1.0
+  )
+
+  mse: F32 = qm.qm_mse(&img[0], &img[0], harness_w, harness_h)
+  psnr: F32 = qm.qm_psnr_db(&img[0], &img[0], harness_w, harness_h, 4.0)
+  comp: qm.QmSsimComponents = qm.qm_ssim_full(&img[0], &img[0], harness_w, harness_h, 4.0)
+  ghost: F32 = qm.qm_ghosting_residual(&img[0], &img[0], &disocc[0], harness_w, harness_h)
+  flicker: F32 = qm.qm_temporal_flicker(&img[0], &img[0], &stat[0], harness_w, harness_h)
+
+  t.assert(h_approx_eq(mse, 0.0, 0.000001), "identical MSE == 0")
+  t.assert(h_approx_eq(psnr, qm.qm_psnr_cap(), 0.0001), "identical PSNR capped at 100 dB")
+  t.assert(h_approx_eq(comp.luma, 1.0, 0.00001), "identical SSIM luma == 1")
+  t.assert(h_approx_eq(comp.contrast, 1.0, 0.00001), "identical SSIM contrast == 1")
+  t.assert(h_approx_eq(comp.structure, 1.0, 0.00001), "identical SSIM structure == 1")
+  t.assert(h_approx_eq(comp.ssim, 1.0, 0.00001), "identical SSIM == 1")
+  t.assert(h_approx_eq(ghost, 0.0, 0.000001), "identical ghosting == 0")
+  t.assert(h_approx_eq(flicker, 0.0, 0.000001), "identical flicker == 0")
+end
+
+def test_metric_monotonic_degradation_blur_and_shift() -> Void
+  ref_img = StaticArray[F32, 3072].zero()
+  blur1 = StaticArray[F32, 3072].zero()
+  blur2 = StaticArray[F32, 3072].zero()
+  blur3 = StaticArray[F32, 3072].zero()
+  shift1 = StaticArray[F32, 3072].zero()
+  shift4 = StaticArray[F32, 3072].zero()
+
+  qm.qm_render_synthetic_scene(
+    &ref_img[0], nil, nil, nil,
+    harness_w, harness_h, 0.0, 0.0,
+    10.0, 10.0, 12.0, 10.0,
+    10.0, 10.0,
+    4.0, 0.0
+  )
+
+  qm.qm_box_blur_3x3(&ref_img[0], &blur1[0], harness_w, harness_h)
+  qm.qm_box_blur_3x3(&blur1[0], &blur2[0], harness_w, harness_h)
+  qm.qm_box_blur_3x3(&blur2[0], &blur3[0], harness_w, harness_h)
+
+  qm.qm_shift_frame_int(&ref_img[0], &shift1[0], harness_w, harness_h, 1, 0)
+  qm.qm_shift_frame_int(&ref_img[0], &shift4[0], harness_w, harness_h, 4, 0)
+
+  mse_b1: F32 = qm.qm_mse(&ref_img[0], &blur1[0], harness_w, harness_h)
+  mse_b3: F32 = qm.qm_mse(&ref_img[0], &blur3[0], harness_w, harness_h)
+  psnr_b1: F32 = qm.qm_psnr_db(&ref_img[0], &blur1[0], harness_w, harness_h, 1.0)
+  psnr_b3: F32 = qm.qm_psnr_db(&ref_img[0], &blur3[0], harness_w, harness_h, 1.0)
+  ssim_b1: F32 = qm.qm_ssim(&ref_img[0], &blur1[0], harness_w, harness_h, 1.0)
+  ssim_b3: F32 = qm.qm_ssim(&ref_img[0], &blur3[0], harness_w, harness_h, 1.0)
+
+  t.assert(mse_b1 > 0.0 and mse_b3 > mse_b1, "blur MSE increases monotonically")
+  t.assert(psnr_b1 < qm.qm_psnr_cap() and psnr_b3 < psnr_b1, "blur PSNR decreases monotonically")
+  t.assert(ssim_b1 < 1.0 and ssim_b3 < ssim_b1 and ssim_b3 > 0.0, "blur SSIM decreases monotonically")
+
+  psnr_s1: F32 = qm.qm_psnr_db(&ref_img[0], &shift1[0], harness_w, harness_h, 1.0)
+  psnr_s4: F32 = qm.qm_psnr_db(&ref_img[0], &shift4[0], harness_w, harness_h, 1.0)
+  ssim_s1: F32 = qm.qm_ssim(&ref_img[0], &shift1[0], harness_w, harness_h, 1.0)
+  ssim_s4: F32 = qm.qm_ssim(&ref_img[0], &shift4[0], harness_w, harness_h, 1.0)
+
+  t.assert(psnr_s1 < qm.qm_psnr_cap() and psnr_s4 < psnr_s1, "shift PSNR decreases monotonically")
+  t.assert(ssim_s1 < 1.0 and ssim_s4 < ssim_s1, "shift SSIM decreases monotonically")
+end
+
+def test_ghosting_and_flicker_masks() -> Void
+  prev_img = StaticArray[F32, 3072].zero()
+  curr_img = StaticArray[F32, 3072].zero()
+  ghosted = StaticArray[F32, 3072].zero()
+  flickered = StaticArray[F32, 3072].zero()
+  disocc = StaticArray[U8, 1024].zero()
+  stat = StaticArray[U8, 1024].zero()
+
+  qm.qm_render_synthetic_scene(
+    &prev_img[0], nil, nil, nil,
+    harness_w, harness_h, 0.0, 0.0,
+    8.0, 10.0, 10.0, 10.0,
+    8.0, 10.0,
+    4.0, 0.0
+  )
+  qm.qm_render_synthetic_scene(
+    &curr_img[0], nil, &disocc[0], &stat[0],
+    harness_w, harness_h, 0.0, 0.0,
+    12.0, 10.0, 10.0, 10.0,
+    8.0, 10.0,
+    4.0, 0.0
+  )
+
+  disocc_count: U32 = 0
+  static_count: U32 = 0
+  p: Usize = 0
+  while p < harness_pixels
+    if disocc[p] != 0
+      disocc_count += 1
+    end
+    if stat[p] != 0
+      static_count += 1
+    end
+    off: Usize = p * 3
+    # Build ghosted frame: blend stale prev_img onto disoccluded region only.
+    if disocc[p] != 0
+      ghosted[off + 0] = curr_img[off + 0] * 0.4 + prev_img[off + 0] * 0.6
+      ghosted[off + 1] = curr_img[off + 1] * 0.4 + prev_img[off + 1] * 0.6
+      ghosted[off + 2] = curr_img[off + 2] * 0.4 + prev_img[off + 2] * 0.6
+    else
+      ghosted[off + 0] = curr_img[off + 0]
+      ghosted[off + 1] = curr_img[off + 1]
+      ghosted[off + 2] = curr_img[off + 2]
+    end
+    # Build flickered frame: oscillate static background luma only.
+    if stat[p] != 0
+      delta: F32 = 0.12
+      if (p & 1) == 0
+        delta = -0.12
+      end
+      flickered[off + 0] = qm.qm_clamp_f32(curr_img[off + 0] + delta, 0.0, 1.0)
+      flickered[off + 1] = qm.qm_clamp_f32(curr_img[off + 1] + delta, 0.0, 1.0)
+      flickered[off + 2] = qm.qm_clamp_f32(curr_img[off + 2] + delta, 0.0, 1.0)
+    else
+      flickered[off + 0] = curr_img[off + 0]
+      flickered[off + 1] = curr_img[off + 1]
+      flickered[off + 2] = curr_img[off + 2]
+    end
+    p += 1
+  end
+
+  t.assert(disocc_count >= 20, "synthetic scene exposes disoccluded mask")
+  t.assert(static_count >= 400, "synthetic scene exposes static mask")
+
+  base_ghost: F32 = qm.qm_ghosting_residual(&curr_img[0], &curr_img[0], &disocc[0], harness_w, harness_h)
+  bad_ghost: F32 = qm.qm_ghosting_residual(&curr_img[0], &ghosted[0], &disocc[0], harness_w, harness_h)
+  base_flicker: F32 = qm.qm_temporal_flicker(&prev_img[0], &curr_img[0], &stat[0], harness_w, harness_h)
+  bad_flicker: F32 = qm.qm_temporal_flicker(&curr_img[0], &flickered[0], &stat[0], harness_w, harness_h)
+  ghost_static_flicker: F32 = qm.qm_temporal_flicker(&curr_img[0], &ghosted[0], &stat[0], harness_w, harness_h)
+
+  t.assert(h_approx_eq(base_ghost, 0.0, 0.000001), "clean frame ghosting == 0")
+  t.assert(bad_ghost > 0.05, "stale history on disocclusion raises ghosting residual")
+  t.assert(h_approx_eq(base_flicker, 0.0, 0.000001), "static background has zero base flicker")
+  t.assert(h_approx_eq(ghost_static_flicker, 0.0, 0.000001), "ghosting only affects disoccluded mask")
+  t.assert(bad_flicker > 0.08, "static luma oscillation raises flicker index")
+end
+
+def test_synthetic_temporal_ycocg_and_emissive() -> Void
+  curr_rgb = StaticArray[F32, 3072].zero()
+  curr_depth = StaticArray[F32, 1024].zero()
+  prev_depth = StaticArray[F32, 1024].zero()
+  disocc = StaticArray[U8, 1024].zero()
+  stat = StaticArray[U8, 1024].zero()
+  accum_rgb = StaticArray[F32, 3072].zero()
+  prev_accum = StaticArray[F32, 3072].zero()
+
+  # Frame 0 baseline
+  qm.qm_render_synthetic_scene(
+    &prev_accum[0], &prev_depth[0], nil, nil,
+    harness_w, harness_h, 0.0, 0.0,
+    8.0, 10.0, 10.0, 10.0,
+    8.0, 10.0,
+    4.0, 1.0
+  )
+
+  # Frame 1 moves box right by 4 px with Halton jitter
+  jx: F32 = 0.0
+  jy: F32 = 0.0
+  phases: U32 = verglas.verglas_jitter_offset_scaled(1, 16, 16, harness_w, harness_h, &jx, &jy)
+  t.assert_eq_u64(phases.to_u64, 32, "2x upscale uses 32 Halton phases")
+
+  qm.qm_render_synthetic_scene(
+    &curr_rgb[0], &curr_depth[0], &disocc[0], &stat[0],
+    harness_w, harness_h, jx, jy,
+    12.0, 10.0, 10.0, 10.0,
+    8.0, 10.0,
+    4.0, 1.0
+  )
+
+  samples = StaticArray[F32, 27].zero()
+  disocc_rejected: U32 = 0
+  max_emissive_r: F32 = 0.0
+  y: U32 = 1
+  while y < harness_h - 1
+    x: U32 = 1
+    while x < harness_w - 1
+      p: Usize = y.to_usize * harness_w.to_usize + x.to_usize
+      off: Usize = p * 3
+      # Sample 0 is center pixel; remaining 8 are 3x3 neighborhood.
+      samples[0] = curr_rgb[off + 0]
+      samples[1] = curr_rgb[off + 1]
+      samples[2] = curr_rgb[off + 2]
+      si: Usize = 1
+      ky: I32 = -1
+      while ky <= 1
+        kx: I32 = -1
+        while kx <= 1
+          if kx != 0 or ky != 0
+            no: Usize = ((y.to_i32 + ky).to_usize * harness_w.to_usize + (x.to_i32 + kx).to_usize) * 3
+            samples[si * 3 + 0] = curr_rgb[no + 0]
+            samples[si * 3 + 1] = curr_rgb[no + 1]
+            samples[si * 3 + 2] = curr_rgb[no + 2]
+            si += 1
+          end
+          kx += 1
+        end
+        ky += 1
+      end
+
+      res: verglas.VerglasColorClampResult = verglas.verglas_temporal_clamp_ycocg(
+        prev_accum[off + 0], prev_accum[off + 1], prev_accum[off + 2],
+        &samples[0], 9, 1.25,
+        curr_depth[p], prev_depth[p],
+        0.0, 0.0
+      )
+      t.assert(h_isfinite_f32(res.r) and h_isfinite_f32(res.g) and h_isfinite_f32(res.b), "clamp finite")
+      t.assert(res.r >= 0.0 and res.g >= 0.0 and res.b >= 0.0, "clamp non-negative")
+      accum_rgb[off + 0] = res.r
+      accum_rgb[off + 1] = res.g
+      accum_rgb[off + 2] = res.b
+      if res.r > max_emissive_r
+        max_emissive_r = res.r
+      end
+      if disocc[p] != 0
+        t.assert_eq_u64(res.disoccluded.to_u64, 1, "disoccluded depth jump detected")
+        t.assert(h_approx_eq(res.blend_weight, 1.0, 0.0001), "disocclusion drops stale history")
+        disocc_rejected += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+
+  t.assert(disocc_rejected >= 20, "all interior disoccluded pixels rejected")
+  t.assert(max_emissive_r > 2.0, "bright emissive highlight remains HDR")
+
+  # Disoccluded region matches current frame with zero residual ghosting.
+  ghost_err: F32 = qm.qm_ghosting_residual(&curr_rgb[0], &accum_rgb[0], &disocc[0], harness_w, harness_h)
+  t.assert(h_approx_eq(ghost_err, 0.0, 0.0001), "rejected disocclusion produces zero ghosting")
+end
+
+def test_rcas_halton_and_drs_integration() -> Void
+  # RCAS sharpness curve monotonicity and bounds.
+  peak: F32 = verglas.verglas_rcas_peak_limit()
+  s0: F32 = verglas.verglas_rcas_sharpness_stop(0.0)
+  s25: F32 = verglas.verglas_rcas_sharpness_stop(0.25)
+  s50: F32 = verglas.verglas_rcas_sharpness_stop(0.50)
+  s100: F32 = verglas.verglas_rcas_sharpness_stop(1.0)
+  sp50: F32 = verglas.verglas_rcas_stops_from_percent(50.0)
+
+  t.assert(h_approx_eq(s0, 0.0, 0.000001), "RCAS 0.0 == 0")
+  t.assert(s25 > s0 and s50 > s25 and s100 > s50, "RCAS gain strictly monotonic")
+  t.assert(h_approx_eq(s100, peak, 0.000001), "RCAS 1.0 == peak limit")
+  t.assert(h_approx_eq(s50, sp50, 0.000001), "RCAS percent helper matches norm")
+
+  # Halton quadrant coverage across scaled 1.5x (18-phase) jitter cycle.
+  q0: U32 = 0
+  q1: U32 = 0
+  q2: U32 = 0
+  q3: U32 = 0
+  i: U32 = 0
+  while i < 18
+    jx: F32 = 0.0
+    jy: F32 = 0.0
+    p_len: U32 = verglas.verglas_jitter_offset_scaled(i, 1280, 720, 1920, 1080, &jx, &jy)
+    t.assert_eq_u64(p_len.to_u64, 18, "1.5x quality uses 18 Halton phases")
+    t.assert(jx >= -0.5 and jx <= 0.5 and jy >= -0.5 and jy <= 0.5, "Halton bounded [-0.5, 0.5]")
+    if jx < 0.0 and jy < 0.0
+      q0 += 1
+    elsif jx >= 0.0 and jy < 0.0
+      q1 += 1
+    elsif jx < 0.0 and jy >= 0.0
+      q2 += 1
+    else
+      q3 += 1
+    end
+    i += 1
+  end
+  t.assert(q0 >= 2 and q1 >= 2 and q2 >= 2 and q3 >= 2, "Halton covers all four quadrants")
+
+  # DRS adaptation parity with Verglas extent/jitter/RCAS functions.
+  cfg: drs.VerglasDrsConfig = drs.vdrs_default_config(60)
+  st = drs.VerglasDrsState.zero()
+  drs.vdrs_init(&st, &cfg, 1920, 1080)
+  init_rcas: F32 = st.rcas_sharpness
+  t.assert_eq_u64(st.render_w.to_u64, 1920, "DRS starts native width")
+  t.assert_eq_u64(st.halton_phase_len.to_u64, verglas.verglas_jitter_phase_count(st.render_w, 1920).to_u64, "DRS Halton parity")
+
+  resized: Bool = false
+  f: U32 = 0
+  while f < 8
+    if drs.vdrs_step(&st, &cfg, 24.0, 1920, 1080)
+      resized = true
+    end
+    f += 1
+  end
+  t.assert(resized, "DRS scales down under sustained overload")
+  t.assert(st.render_w < 1920 and st.render_w >= 64, "DRS reduced width valid")
+  t.assert_eq_u64((st.render_w % 2).to_u64, 0, "DRS width even")
+  t.assert_eq_u64(st.halton_phase_len.to_u64, verglas.verglas_jitter_phase_count(st.render_w, 1920).to_u64, "DRS post-scale Halton parity")
+  t.assert(st.rcas_sharpness > init_rcas, "DRS increases RCAS sharpness as ratio rises")
+
+  # Verify standard depth linearization & identity unproject-reproject roundtrip.
+  lin_std: F32 = verglas.verglas_linearize_depth(0.5, 0.1, 100.0, 0)
+  lin_rev: F32 = verglas.verglas_linearize_depth(0.5, 0.1, 100.0, 1)
+  t.assert(h_approx_eq(lin_std, lin_rev, 0.0001), "standard and reversed-Z match at midpoint")
+
+  ident = verglas.VerglasMat4.zero()
+  ident.m[0] = 1.0
+  ident.m[5] = 1.0
+  ident.m[10] = 1.0
+  ident.m[15] = 1.0
+  rep: verglas.VerglasReprojectResult = verglas.verglas_unproject_reproject(0.25, 0.75, 0.5, &ident, &ident)
+  t.assert_eq_u64(rep.valid.to_u64, 1, "identity reproject valid")
+  t.assert(h_approx_eq(rep.prev_uv_x, 0.25, 0.00001), "identity reproject uv_x")
+  t.assert(h_approx_eq(rep.prev_uv_y, 0.75, 0.00001), "identity reproject uv_y")
+end
