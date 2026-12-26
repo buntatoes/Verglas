@@ -335,6 +335,289 @@ VerglasPushConstants verglas_build_push_constants(
   float far_plane
 );
 
+/* ---------------------------------------------------------------------------
+ * Verglas Fast-RT: 2-level SAH BVH, Cascaded L1 SH Probe Volume & RT Presets
+ * --------------------------------------------------------------------------- */
+
+typedef struct VerglasPtTri {
+  float v0[4];
+  float e1[4];
+  float e2[4];
+  float nrm_area[4];
+} VerglasPtTri;
+
+typedef struct VerglasPtBvhNode {
+  float bmin_x;
+  float bmin_y;
+  float bmin_z;
+  uint32_t left_first;
+  float bmax_x;
+  float bmax_y;
+  float bmax_z;
+  uint32_t prim_count;
+} VerglasPtBvhNode;
+
+typedef struct VerglasPtInstance {
+  float inv_r0[4];
+  float inv_r1[4];
+  float inv_r2[4];
+  float nrm_r0[4];
+  float nrm_r1[4];
+  float nrm_r2[4];
+  float albedo_rough[4];
+  float emissive_metal[4];
+  float aabb_min_id[4];
+  float aabb_max_pad[4];
+} VerglasPtInstance;
+
+typedef struct VerglasPtInstanceMeta {
+  float albedo_rough[4];
+  float emissive_metal[4];
+  uint32_t tri_base;
+  uint32_t flags;
+  uint32_t entity_tag;
+  uint32_t pad0;
+} VerglasPtInstanceMeta;
+
+typedef struct VerglasPtSceneUbo {
+  float inv_view_proj[16];
+  float view_proj[16];
+  float cam_world_time[4];
+  float sun_dir_int[4];
+  float sun_col_ang[4];
+  float amb_col_fog[4];
+  float fog_col_wet[4];
+  float sky_zen_ambw[4];
+  float sky_hor_fogs[4];
+  uint32_t dims[4];
+  uint32_t counts[4];
+  float pt_cfg[4];
+  uint32_t pt_flags[4];
+} VerglasPtSceneUbo;
+
+typedef struct VerglasPtProbe {
+  float sh_r[4];
+  float sh_g[4];
+  float sh_b[4];
+  float meta[4];
+} VerglasPtProbe;
+
+typedef struct VerglasPtProbeUbo {
+  int32_t c0_origin[4];
+  int32_t c1_origin[4];
+  int32_t c0_prev_origin[4];
+  int32_t c1_prev_origin[4];
+  uint32_t grid_dims[4];
+  float spacings[4];
+  uint32_t slice_cfg[4];
+  float hyst_cfg[4];
+} VerglasPtProbeUbo;
+
+typedef struct VerglasPtTemporalPush {
+  uint32_t pt_w;
+  uint32_t pt_h;
+  uint32_t ren_w;
+  uint32_t ren_h;
+  float near_z;
+  float far_z;
+  float max_hist_frames;
+  uint32_t reset_history;
+  uint32_t frame_index;
+  uint32_t pt_mode;
+  uint32_t rt_flags;
+  uint32_t checkerboard;
+} VerglasPtTemporalPush;
+
+typedef struct VerglasPtAtrousPush {
+  uint32_t pt_w;
+  uint32_t pt_h;
+  uint32_t ren_w;
+  uint32_t ren_h;
+  int32_t step_size;
+  int32_t iter_index;
+  float near_z;
+  float far_z;
+  float phi_depth;
+  float phi_normal;
+  float phi_rough;
+  uint32_t rt_flags;
+} VerglasPtAtrousPush;
+
+typedef struct VerglasPtComposePush {
+  uint32_t ren_w;
+  uint32_t ren_h;
+  uint32_t pt_w;
+  uint32_t pt_h;
+  float near_z;
+  float far_z;
+  float ibl_gain;
+  uint32_t pt_mode;
+  float rain_wetness;
+  float dusk_fac;
+  float night_fac;
+  uint32_t has_ibl;
+} VerglasPtComposePush;
+
+typedef struct VerglasPtQualityParams {
+  uint32_t mode;
+  uint32_t spp;
+  uint32_t max_bounces;
+  uint8_t full_res;
+  uint8_t checkerboard;
+  uint8_t pad0;
+  uint8_t pad1;
+  uint32_t atrous_iters;
+  float max_hist_frames;
+  float sun_ang_rad;
+} VerglasPtQualityParams;
+
+typedef struct VerglasRenderSettingsDecoded {
+  uint32_t scale_qual;
+  uint32_t aa_backend;
+  uint32_t gfx_preset;
+  uint32_t rt_quality;
+  uint32_t rt_flags;
+  uint32_t rcas_sharpness_pct;
+  uint32_t drs_fps_code;
+  uint32_t drs_target_fps;
+  uint8_t drs_enabled;
+  uint8_t rt_flags_explicit;
+  uint8_t pad0;
+  uint8_t pad1;
+} VerglasRenderSettingsDecoded;
+
+typedef struct VerglasPtPrimInfo {
+  float bmin_x;
+  float bmin_y;
+  float bmin_z;
+  float cx;
+  float bmax_x;
+  float bmax_y;
+  float bmax_z;
+  float cy;
+  float cz;
+  uint32_t orig_idx;
+} VerglasPtPrimInfo;
+
+typedef struct VerglasPtHitCpu {
+  uint32_t inst_idx;
+  uint32_t tri_idx;
+  float t;
+  float nx;
+  float ny;
+  float nz;
+  uint8_t hit;
+  uint8_t pad0;
+  uint8_t pad1;
+  uint8_t pad2;
+} VerglasPtHitCpu;
+
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtTri) == 64u, "VerglasPtTri must be 64 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtBvhNode) == 32u, "VerglasPtBvhNode must be 32 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtInstance) == 160u, "VerglasPtInstance must be 160 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtInstanceMeta) == 48u, "VerglasPtInstanceMeta must be 48 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtSceneUbo) == 304u, "VerglasPtSceneUbo must be 304 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtProbe) == 64u, "VerglasPtProbe must be 64 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtProbeUbo) == 128u, "VerglasPtProbeUbo must be 128 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtTemporalPush) == 48u, "VerglasPtTemporalPush must be 48 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtAtrousPush) == 48u, "VerglasPtAtrousPush must be 48 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtComposePush) == 48u, "VerglasPtComposePush must be 48 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtQualityParams) == 28u, "VerglasPtQualityParams must be 28 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasRenderSettingsDecoded) == 36u, "VerglasRenderSettingsDecoded must be 36 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtPrimInfo) == 40u, "VerglasPtPrimInfo must be 40 bytes");
+VERGLAS_STATIC_ASSERT(sizeof(VerglasPtHitCpu) == 28u, "VerglasPtHitCpu must be 28 bytes");
+
+uint32_t verglas_pt_flag_double_sided(void);
+uint32_t verglas_pt_flag_cast_shadow(void);
+uint32_t verglas_pt_flag_emissive(void);
+uint32_t verglas_pt_rt_shadows(void);
+uint32_t verglas_pt_rt_reflections(void);
+uint32_t verglas_pt_rt_gi(void);
+uint32_t verglas_pt_rt_all(void);
+uint32_t verglas_pt_probe_count(void);
+float verglas_pt_probe_c0_spacing(void);
+float verglas_pt_probe_c1_spacing(void);
+
+VerglasPtQualityParams verglas_pt_quality_params(uint32_t pt_mode);
+uint32_t verglas_pt_drs_target_fps_for_code(uint32_t code);
+uint32_t verglas_pt_pack_render_settings(
+  uint32_t scale_qual,
+  uint32_t aa_backend,
+  uint32_t rcas_pct,
+  uint32_t drs_enabled,
+  uint32_t drs_fps_code,
+  uint32_t gfx_preset,
+  uint32_t rt_quality,
+  uint32_t rt_flags,
+  uint32_t rt_explicit
+);
+VerglasRenderSettingsDecoded verglas_pt_decode_render_settings(uint32_t reserved);
+float verglas_pt_u32_to_f32_bits(uint32_t u);
+uint32_t verglas_pt_f32_to_u32_bits(float f);
+void verglas_pt_r2_sample(uint32_t index, float *out_x, float *out_y);
+
+uint32_t verglas_pt_build_blas(
+  const uint8_t *verts_bytes,
+  uint32_t vert_count,
+  uintptr_t vert_stride,
+  const uint32_t *indices,
+  uint32_t index_count,
+  VerglasPtBvhNode *out_nodes,
+  uint32_t max_nodes,
+  VerglasPtTri *out_tris,
+  uint32_t max_tris,
+  uint32_t *out_tri_count,
+  VerglasPtPrimInfo *scratch_prims,
+  VerglasPtTri *scratch_tris
+);
+uint32_t verglas_pt_build_tlas(
+  const VerglasPtInstance *in_insts,
+  uint32_t inst_count,
+  VerglasPtBvhNode *out_nodes,
+  uint32_t max_nodes,
+  VerglasPtInstance *out_insts,
+  VerglasPtPrimInfo *scratch_prims
+);
+uint32_t verglas_pt_fill_instance_xform(
+  const float *model_m,
+  float lmin_x, float lmin_y, float lmin_z,
+  float lmax_x, float lmax_y, float lmax_z,
+  VerglasPtInstance *dst
+);
+VerglasPtHitCpu verglas_pt_trace_tlas_cpu(
+  float ox, float oy, float oz,
+  float dx, float dy, float dz,
+  float tmin, float tmax_in,
+  const VerglasPtBvhNode *tlas_nodes,
+  uint32_t tlas_node_cnt,
+  const VerglasPtInstance *tlas_insts,
+  const VerglasPtBvhNode *blas_nodes,
+  const VerglasPtTri *blas_tris,
+  uint32_t any_hit
+);
+
+uint32_t verglas_pt_probe_toroidal_idx(uint32_t cascade, int32_t gx, int32_t gy, int32_t gz);
+void verglas_pt_probe_snap_origin(float cam_x, float cam_y, float cam_z, float spacing, int32_t *out_origin);
+uint32_t verglas_pt_update_probe_cascades(
+  float cam_x, float cam_y, float cam_z,
+  int32_t *io_c0_origin,
+  int32_t *io_c1_origin,
+  int32_t *out_c0_prev,
+  int32_t *out_c1_prev,
+  uint32_t reset_all
+);
+void verglas_pt_sh_accum_dir(
+  VerglasPtProbe *probe,
+  float dx, float dy, float dz,
+  float rad_r, float rad_g, float rad_b,
+  float solid_angle_w
+);
+void verglas_pt_sh_eval_irradiance(
+  const VerglasPtProbe *probe,
+  float nx, float ny, float nz,
+  float *out_rgb
+);
+
 #ifdef __cplusplus
 }
 #endif

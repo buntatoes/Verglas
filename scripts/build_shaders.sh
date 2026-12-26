@@ -45,12 +45,26 @@ for src in "${SHADER_DIR}"/*.comp; do
   spv="${OUT_DIR}/${base}.spv"
 
   printf "SPV  %s -> %s\n" "${base}.comp" "${base}.spv"
-  glslc -O -Werror "${src}" -o "${spv}"
+  case "${base}" in
+    *_rq)
+      glslc --target-env=vulkan1.2 -O -Werror "${src}" -o "${spv}"
+      ;;
+    *)
+      glslc -O -Werror "${src}" -o "${spv}"
+      ;;
+  esac
   count=$((count + 1))
 
   if [ "${HAS_SPIRV_VAL}" -eq 1 ]; then
     printf "VAL  %s\n" "${base}.spv"
-    spirv-val "${spv}"
+    case "${base}" in
+      *_rq)
+        spirv-val --target-env vulkan1.2 "${spv}"
+        ;;
+      *)
+        spirv-val "${spv}"
+        ;;
+    esac
   fi
 
   if [ "${HAS_SPIRV_CROSS}" -eq 1 ]; then

@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for Verglas Fast-RT (freestanding 2-level SAH BVH, Cascaded L1 SH
+# Probe Volume, R2 sampling, presets, render-settings ABI, and CPU reference tracer).
+
+import "std/test" as t
+import verglas_pt as vpt
+
+extern "C" def vptt_cosf(x: F32) -> F32 = "cosf"
+extern "C" def vptt_sinf(x: F32) -> F32 = "sinf"
+extern "C" def vptt_sqrtf(x: F32) -> F32 = "sqrtf"
+
+def abs_f(x: F32) -> F32
+  if x < 0.0 return -x end
+  x
+end
+
+def near_f(a: F32, b: F32, eps: F32) -> Bool
+  abs_f(a - b) <= eps
+end
+
+def make_trs_mat(tx: F32, ty: F32, tz: F32, sx: F32, sy: F32, sz: F32, rot_y_45: Bool) -> StaticArray[F32, 16]
+  c: F32 = 1.0
+  s: F32 = 0.0
+  if rot_y_45
+    c = 0.70710678
+    s = 0.70710678
+  end
+  [
+    c * sx, 0.0, -s * sx, 0.0,
+    0.0, sy, 0.0, 0.0,
+    s * sz, 0.0, c * sz, 0.0,
+    tx, ty, tz, 1.0
+  ]
+end
+
+def test_verglas_pt_abi_and_presets() -> Void
+  t.assert_eq_u64(sizeof[vpt.VerglasPtTri]().to_u64, 64, "VerglasPtTri == 64B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtBvhNode]().to_u64, 32, "VerglasPtBvhNode == 32B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtInstance]().to_u64, 160, "VerglasPtInstance == 160B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtInstanceMeta]().to_u64, 48, "VerglasPtInstanceMeta == 48B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtSceneUbo]().to_u64, 304, "VerglasPtSceneUbo == 304B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtProbe]().to_u64, 64, "VerglasPtProbe == 64B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtProbeUbo]().to_u64, 128, "VerglasPtProbeUbo == 128B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtTemporalPush]().to_u64, 48, "VerglasPtTemporalPush == 48B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtAtrousPush]().to_u64, 48, "VerglasPtAtrousPush == 48B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtComposePush]().to_u64, 48, "VerglasPtComposePush == 48B")
+
+  q0 = vpt.verglas_pt_quality_params(0)
+  t.assert_eq_u64(q0.spp.to_u64, 0, "OFF spp == 0")
+  q1 = vpt.verglas_pt_quality_params(1)
+  t.assert_eq_u64(q1.checkerboard.to_u64, 1, "LOW checkerboard")
+  t.assert_eq_u64(q1.full_res.to_u64, 0, "LOW half-res")
+  t.assert_eq_u64(q1.atrous_iters.to_u64, 2, "LOW 2 passes")
+  q2 = vpt.verglas_pt_quality_params(2)
+  t.assert_eq_u64(q2.checkerboard.to_u64, 0, "MED full-rate half-res")
+  t.assert_eq_u64(q2.atrous_iters.to_u64, 3, "MED 3 passes")
+  q3 = vpt.verglas_pt_quality_params(3)
+  t.assert_eq_u64(q3.full_res.to_u64, 1, "HIGH full-res")
+  t.assert_eq_u64(q3.checkerboard.to_u64, 1, "HIGH checkerboard")
+  q4 = vpt.verglas_pt_quality_params(4)
+  t.assert_eq_u64(q4.full_res.to_u64, 1, "ULTRA full-res")
+  t.assert_eq_u64(q4.checkerboard.to_u64, 0, "ULTRA full-rate")
+  t.assert_eq_u64(q4.spp.to_u64, 1, "ULTRA 1 spp + Probe Volume")
+end
+
+def test_verglas_pt_r2_and_settings_codec() -> Void
+  q00: U32 = 0; q10: U32 = 0; q01: U32 = 0; q11: U32 = 0
+  i: U32 = 0
+  while i < 128
+    rx: F32 = 0.0; ry: F32 = 0.0
+    vpt.verglas_pt_r2_sample(i, &rx, &ry)
+    t.assert(rx >= 0.0 and rx < 1.0 and ry >= 0.0 and ry < 1.0, "R2 in [0,1)")
+    if rx < 0.5 and ry < 0.5 q00 += 1
+    elsif rx >= 0.5 and ry < 0.5 q10 += 1
+    elsif rx < 0.5 and ry >= 0.5 q01 += 1
+    else q11 += 1
+    end
+    i += 1
+  end
+  t.assert(q00 >= 28 and q10 >= 28 and q01 >= 28 and q11 >= 28, "R2 stratified")
+
+  packed = vpt.verglas_pt_pack_render_settings(2, 3, 80, 1, 5, 4, 3, vpt.verglas_pt_rt_shadows() | vpt.verglas_pt_rt_reflections(), 1)
+  dec = vpt.verglas_pt_decode_render_settings(packed)
+  t.assert_eq_u64(dec.scale_qual.to_u64, 2, "scale_qual == 2")
+  t.assert_eq_u64(dec.aa_backend.to_u64, 3, "aa_backend == 3")
+  t.assert_eq_u64(dec.rcas_sharpness_pct.to_u64, 80, "RCAS == 80")
+  t.assert_eq_u64(dec.drs_enabled.to_u64, 1, "DRS enabled")
+  t.assert_eq_u64(dec.drs_target_fps.to_u64, 120, "DRS target 120 FPS")
+  t.assert_eq_u64(dec.rt_quality.to_u64, 3, "RT quality HIGH")
+  t.assert_eq_u64(dec.rt_flags.to_u64, 3, "RT Shadows+Refl")
+end
+
+def test_verglas_pt_bvh_and_cpu_tracer() -> Void
+  verts = StaticArray[F32, 24].zero()
+  coords: StaticArray[F32, 24] = [
+    -0.5, -0.5, -0.5,  0.5, -0.5, -0.5,  0.5, 0.5, -0.5, -0.5, 0.5, -0.5,
+    -0.5, -0.5,  0.5,  0.5, -0.5,  0.5,  0.5, 0.5,  0.5, -0.5, 0.5,  0.5
+  ]
+  vi: Usize = 0
+  while vi < 24
+    verts[vi] = coords[vi]
+    vi += 1
+  end
+  indices: StaticArray[U32, 36] = [
+    4, 5, 6, 4, 6, 7, 1, 0, 3, 1, 3, 2,
+    5, 1, 2, 5, 2, 6, 0, 4, 7, 0, 7, 3,
+    7, 6, 2, 7, 2, 3, 0, 1, 5, 0, 5, 4
+  ]
+
+  bnodes = StaticArray[vpt.VerglasPtBvhNode, 32].zero()
+  btris = StaticArray[vpt.VerglasPtTri, 16].zero()
+  built_tris: U32 = 0
+  bn = vpt.verglas_pt_build_blas(
+    bitcast[Ptr[U8]?](&verts[0]), 8, 12, &indices[0], 36,
+    &bnodes[0], 32, &btris[0], 16, &built_tris, nil, nil
+  )
+  t.assert(bn >= 3 and built_tris == 12, "freestanding cube BLAS built")
+
+  in_insts = StaticArray[vpt.VerglasPtInstance, 3].zero()
+  out_insts = StaticArray[vpt.VerglasPtInstance, 3].zero()
+  tnodes = StaticArray[vpt.VerglasPtBvhNode, 16].zero()
+
+  m0 = make_trs_mat(0.0, 0.0, -4.0, 1.0, 1.0, 1.0, false)
+  t.assert_eq_u64(vpt.verglas_pt_fill_instance_xform(&m0[0], -0.5, -0.5, -0.5, 0.5, 0.5, 0.5, &in_insts[0]).to_u64, 1, "xform 0")
+  in_insts[0].nrm_r2[3] = vpt.verglas_pt_u32_to_f32_bits(vpt.verglas_pt_flag_cast_shadow())
+  in_insts[0].aabb_min_id[3] = vpt.verglas_pt_u32_to_f32_bits(100)
+
+  m1 = make_trs_mat(5.0, 0.0, -4.0, 1.0, 2.0, 1.0, true)
+  t.assert_eq_u64(vpt.verglas_pt_fill_instance_xform(&m1[0], -0.5, -0.5, -0.5, 0.5, 0.5, 0.5, &in_insts[1]).to_u64, 1, "xform 1")
+  in_insts[1].nrm_r2[3] = vpt.verglas_pt_u32_to_f32_bits(0)
+  in_insts[1].aabb_min_id[3] = vpt.verglas_pt_u32_to_f32_bits(200)
+
+  tn = vpt.verglas_pt_build_tlas(&in_insts[0], 2, &tnodes[0], 16, &out_insts[0], nil)
+  t.assert(tn >= 1, "freestanding TLAS built")
+
+  h0 = vpt.verglas_pt_trace_tlas_cpu(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0, &tnodes[0], tn, &out_insts[0], &bnodes[0], &btris[0], 0)
+  t.assert_eq_u64(h0.hit.to_u64, 1, "hits cube 0")
+  t.assert(near_f(h0.t, 3.5, 0.002), "cube 0 distance == 3.5")
+
+  h_skip = vpt.verglas_pt_trace_tlas_cpu(5.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0, &tnodes[0], tn, &out_insts[0], &bnodes[0], &btris[0], 1)
+  t.assert_eq_u64(h_skip.hit.to_u64, 0, "any_hit skips non-shadow instance")
+end
+
+def test_verglas_pt_l1_sh_probes() -> Void
+  idx_neg = vpt.verglas_pt_probe_toroidal_idx(0, -1, -1, -1)
+  t.assert_eq_u64(idx_neg.to_u64, (9 * 32 + 31) * 32 + 31, "toroidal wrap (-1,-1,-1)")
+
+  c0 = StaticArray[I32, 4].zero()
+  c1 = StaticArray[I32, 4].zero()
+  c0p = StaticArray[I32, 4].zero()
+  c1p = StaticArray[I32, 4].zero()
+  t.assert_eq_u64(vpt.verglas_pt_update_probe_cascades(0.0, 2.0, 0.0, &c0[0], &c1[0], &c0p[0], &c1p[0], 1).to_u64, 20480, "reset invalidates 20480")
+  t.assert_eq_u64(vpt.verglas_pt_update_probe_cascades(0.4, 2.0, 0.4, &c0[0], &c1[0], &c0p[0], &c1p[0], 0).to_u64, 0, "sub-cell move invalidates 0")
+  t.assert_eq_u64(vpt.verglas_pt_update_probe_cascades(2.75, 2.0, 0.4, &c0[0], &c1[0], &c0p[0], &c1p[0], 0).to_u64, 320, "1-cell C0 shift invalidates 320")
+
+  pr = vpt.VerglasPtProbe {
+    sh_r: [0.0, 0.0, 0.0, 0.0], sh_g: [0.0, 0.0, 0.0, 0.0],
+    sh_b: [0.0, 0.0, 0.0, 0.0], meta: [1.0, 10.0, 1.0, 0.0]
+  }
+  n_dirs: U32 = 512
+  sw: F32 = (4.0 * 3.14159265) / n_dirs.to_f32
+  ga: F32 = 2.39996323
+  di: U32 = 0
+  while di < n_dirs
+    u = (di.to_f32 + 0.5) / n_dirs.to_f32
+    y = 1.0 - 2.0 * u
+    r_xz = vptt_sqrtf(1.0 - y * y)
+    phi = ga * di.to_f32
+    if y > 0.0
+      vpt.verglas_pt_sh_accum_dir(&pr, r_xz * vptt_cosf(phi), y, r_xz * vptt_sinf(phi), 1.0, 1.0, 1.0, sw)
+    end
+    di += 1
+  end
+  rgb = StaticArray[F32, 3].zero()
+  vpt.verglas_pt_sh_eval_irradiance(&pr, 0.0, 1.0, 0.0, &rgb[0])
+  t.assert(near_f(rgb[0], 1.0, 0.03), "upper hemisphere +Y == 1.0")
+  vpt.verglas_pt_sh_eval_irradiance(&pr, 1.0, 0.0, 0.0, &rgb[0])
+  t.assert(near_f(rgb[0], 0.5, 0.03), "upper hemisphere +X == 0.5")
+  vpt.verglas_pt_sh_eval_irradiance(&pr, 0.0, -1.0, 0.0, &rgb[0])
+  t.assert(rgb[0] >= 0.0 and rgb[0] < 0.04, "upper hemisphere -Y == 0.0")
+end

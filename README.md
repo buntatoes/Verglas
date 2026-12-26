@@ -8,58 +8,91 @@
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" /></a>
 </p>
 
-Temporal upscaling, spatial sharpening, and frame-generation library written in H with GLSL/SPIR-V compute shaders.
+Real-time temporal upscaling, frame generation, and hybrid ray tracing written in H, V, HV, and GLSL/SPIR-V.
 
-## Overview
+## Architecture
 
-`verglas` provides a freestanding, `@[nogc]` H core library and C ABI (`libverglas`, `include/verglas.h`) alongside Vulkan-ready compute shaders for real-time image reconstruction:
+Verglas splits its runtime, tooling, and verification across four layers:
 
-- **Quality presets, scaling & DRS:** `NativeAA` (1.0x), `UltraQuality` (1.3x), `Quality` (1.5x), `Balanced` (1.7x), `Performance` (2.0x), and `UltraPerformance` (3.0x) with even-clamped render extents (`>= 64x64`), plus an asymmetric dynamic resolution scaling controller (`src/verglas_drs.hln`).
-- **Sub-pixel camera jitter & cut detection:** Halton(2, 3) sequences with automatic cycle-length scaling proportional to `(output_width / render_width)^2`, column-major projection matrix jitter helpers, and automatic camera-cut/teleport/FOV/exposure/resize state detection (`src/verglas_cut_detect.hln`).
-- **Depth, motion & reactive masks:** Linearized depth helpers (standard and reversed-Z), UV velocity reprojection, 4x4 clip-to-previous-clip unprojection, YCoCg variance clipping, disocclusion rejection, 3-channel reactive and thin-geometry stability masks (`src/verglas_masks.hln`), and half-resolution specular/volumetric temporal + cross-bilateral denoising (`src/verglas_denoise.hln`).
-- **Optical flow & frame-generation pacing:** Pyramidal optical flow and depth-dilation push/dispatch helpers (`src/verglas_optflow.hln`), explicit frame-generation state machine (`Disabled`, `Ready`, `Interpolated`, `ResetOnCut`), luminance-pyramid bridge (`src/verglas_framegen_bridge.hln`), and frame pacing (`src/verglas_pacing.hln`).
-- **Compute shaders (`shaders/`):**
-  - `verglas_spatial_upscale.comp` — 2x2 structure-tensor elliptical Lanczos-2 upscaling in perceptual `sqrt` HDR space with 2x2 anti-ringing clamping.
-  - `verglas_rcas.comp` — Contrast-damped 5-tap perceptual Laplacian sharpening in `sqrt` HDR space with anti-halo clamping.
-  - `verglas_temporal.comp` — Temporal super-resolution with Halton unjittering, pre-exposure normalization, depth-dilated closest-pixel velocity fetch, separable 4x4 Catmull-Rom history reprojection, YCoCg variance clamping, disocclusion rejection, reactive mask blending, and lock mask stability.
-  - `verglas_framegen.comp` — Bidirectional motion-vector frame interpolation with forward-backward consistency, depth-aware occlusion weighting, and reactive/HUD exclusion.
-  - `verglas_luma_prep.comp` — Log-luminance and motion-energy downsample pyramid for scene-cut and confidence estimation.
-  - `verglas_reactive_mask.comp` — 3-channel reactive, transparency, water, and thin-geometry stability mask generator.
-  - `verglas_denoise_spec.comp` — Dual-mode half-resolution temporal and cross-bilateral denoiser for specular/SSR and volumetric light shafts.
-  - `verglas_depth_dilate.comp` — Closest-depth motion-vector dilation and thin-edge stability pass.
-  - `verglas_optflow_pyr.comp` — Multi-level pyramidal optical flow estimation with optional ST 2084 PQ luma encoding.
+- **H core (`src/*.hln`, `include/verglas.h`):** Freestanding, `@[nogc]` runtime library (`libverglas.so` and `verglas.o`) with a C99 ABI and zero libc, libm, or GC dependencies. Handles quality presets, Halton(2, 3) jitter, dynamic resolution scaling, scene-cut detection, reactive masks, optical-flow pacing, 2-level SAH BVH construction, and cascaded L1 spherical-harmonics probe volumes.
+- **V bindings & CLI (`bindings/v/verglas/`, `tools/verglas_cli.v`):** Native V wrapper module linked directly against `build/verglas.o`, plus `verglas-cli` for querying live ABI presets, compiling compute shaders to SPIR-V, and inspecting compiled SPIR-V headers.
+- **HV verifier (`tools/verglas_verify.hlv`):** Sandboxed SPIR-V artifact verifier built with HV ("H Vigil") under `--policy=strict`. Runs inside a locked-down dual-plane Target process with `Cap.fs_read` scoped strictly to `build/shaders/`.
+- **Vulkan compute shaders (`shaders/*.comp`):** 16 compute shaders covering spatial/temporal upscaling, sharpening, optical flow, frame interpolation, denoising, and Fast-RT path tracing (both `VK_KHR_ray_query` and software compute BVH paths).
+
+## What It Includes
+
+### Upscaling, Sharpening & Temporal Reconstruction
+
+- Quality presets (`NativeAA` 1.0x through `UltraPerformance` 3.0x) with even-clamped render extents (`>= 64x64`) and an asymmetric dynamic resolution controller (`src/verglas_drs.hln`).
+- Halton(2, 3) sub-pixel camera jitter with automatic phase-length scaling, column-major projection matrix helpers, and automatic scene-cut detection across teleports, FOV jumps, exposure shifts, and resizes (`src/verglas_cut_detect.hln`).
+- Elliptical Lanczos-2 spatial upscaling in perceptual `sqrt` HDR space (`verglas_spatial_upscale.comp`), contrast-damped 5-tap Laplacian sharpening (`verglas_rcas.comp`), and temporal super-resolution with separable 4x4 Catmull-Rom history reprojection and YCoCg variance clipping (`verglas_temporal.comp`).
+- 3-channel reactive/transparency/thin-edge masks (`src/verglas_masks.hln`, `verglas_reactive_mask.comp`), closest-depth motion-vector dilation (`verglas_depth_dilate.comp`), and half-resolution specular/volumetric temporal + cross-bilateral denoising (`src/verglas_denoise.hln`, `verglas_denoise_spec.comp`).
+
+### Optical Flow & Frame Generation
+
+- Multi-level pyramidal optical flow (`src/verglas_optflow.hln`, `verglas_optflow_pyr.comp`), luminance-pyramid bridge (`src/verglas_framegen_bridge.hln`, `verglas_luma_prep.comp`), frame pacing (`src/verglas_pacing.hln`), and bidirectional frame interpolation with depth-aware disocclusion handling (`verglas_framegen.comp`).
+
+### Fast-RT Hybrid Path Tracing
+
+- Freestanding 2-level SAH BVH builder (BLAS + TLAS), CPU reference ray tracer, R2 quasi-random sampling, and 32-bit render-settings codec (`src/verglas_pt.hln`).
+- Dual-backend GPU ray tracing: Vulkan 1.2 `VK_KHR_ray_query` (`verglas_pt_trace_rq.comp`, `verglas_pt_probes_rq.comp`) with an automatic Vulkan 1.0 software BVH compute fallback (`verglas_pt_trace.comp`, `verglas_pt_probes.comp`).
+- Cascaded world-space L1 spherical-harmonics irradiance probe volume (two toroidal `32x10x32` cascades at `2.25m` and `6.75m` spacing, 20,480 probes total), screen-space Hi-Z first-hit reflection tracing, optional checkerboard scheduling, temporal reprojection (`verglas_pt_temporal.comp`), 3x3 edge-avoiding a-trous denoising (`verglas_pt_atrous.comp`), and physically based compositing (`verglas_pt_compose.comp`).
 
 ## Compute Shader Bindings & Push Constants
 
-All shaders use `local_size = (8, 8, 1)` and descriptor set `0`. Push-constant structs in `src/` match the GLSL blocks byte-for-byte (verified with `static_assert`).
+All image-space shaders use `local_size = (8, 8, 1)` and probe-update shaders use `local_size = (64, 1, 1)`, all on descriptor set `0`. Struct sizes in `src/` and `include/verglas.h` are checked at compile time with `static_assert`.
 
-| Shader | Push Struct (Bytes) | Bindings (`set = 0`) |
+| Shader | Push / UBO Structs (Bytes) | Bindings (`set = 0`) |
 | --- | --- | --- |
-| `verglas_spatial_upscale.comp` | `VerglasSpatialPush` (32) | `0` input color, `1` output `rgba16f` image |
-| `verglas_rcas.comp` | `VerglasRcasPush` (32) | `0` input color, `1` output `rgba16f` image |
-| `verglas_temporal.comp` | `VerglasPushConstants` (80) | `0` curr color, `1` curr depth, `2` prev depth, `3` motion vec, `4` history color, `5` history meta, `6` reactive mask, `7` lock mask, `8` out color `rgba16f`, `9` out meta `rg16f` |
-| `verglas_framegen.comp` | `VerglasFrameGenPush` / `VfgFrameGenPush` (48) | `0` prev frame, `1` curr frame, `2` prev depth, `3` curr depth, `4` mv prev->curr, `5` mv curr->prev, `6` reactive/HUD mask (`RG`), `7` out interp `rgba16f` |
-| `verglas_luma_prep.comp` | `VerglasLumaPrepPush` / `VfgLumaPrepPush` (32) | `0` src color/pyramid, `1` motion vec, `2` dst pyramid `rg16f` |
-| `verglas_reactive_mask.comp` | `VerglasReactiveMaskPush` (80) + `VerglasReactiveMaskUbo` (96) | `0` curr color, `1` curr depth, `2` motion vec, `3` aux mask, `4` out reactive mask `rgba16f`, `5` params UBO (`std140`) |
-| `verglas_denoise_spec.comp` | `VerglasDenoisePush` (80) | `0` curr signal, `1` curr depth, `2` prev depth, `3` motion vec, `4` normal/roughness, `5` prev normal/roughness, `6` history signal, `7` history meta, `8` out signal `rgba16f`, `9` out meta `rg16f` |
-| `verglas_depth_dilate.comp` | `VerglasDepthDilatePush` (48) | `0` depth, `1` motion vec, `2` out dilated MV `rg16f`, `3` out stability `rg16f` |
+| `verglas_spatial_upscale.comp` | `VerglasSpatialPush` (32) | `0` input color, `1` out `rgba16f` |
+| `verglas_rcas.comp` | `VerglasRcasPush` (32) | `0` input color, `1` out `rgba16f` |
+| `verglas_temporal.comp` | `VerglasPushConstants` (80) | `0` curr color, `1` curr depth, `2` prev depth, `3` MV, `4` hist color, `5` hist meta, `6` reactive, `7` lock, `8` out color `rgba16f`, `9` out meta `rg16f` |
+| `verglas_framegen.comp` | `VerglasFrameGenPush` (48) | `0` prev color, `1` curr color, `2` prev depth, `3` curr depth, `4` MV prev->curr, `5` MV curr->prev, `6` reactive/HUD, `7` out interp `rgba16f` |
+| `verglas_luma_prep.comp` | `VerglasLumaPrepPush` (32) | `0` src color/pyramid, `1` MV, `2` dst pyramid `rg16f` |
+| `verglas_reactive_mask.comp` | `VerglasReactiveMaskPush` (80), `VerglasReactiveMaskUbo` (96) | `0` curr color, `1` curr depth, `2` MV, `3` aux mask, `4` out reactive `rgba16f`, `5` params UBO |
+| `verglas_denoise_spec.comp` | `VerglasDenoisePush` (80) | `0` curr sig, `1` curr depth, `2` prev depth, `3` MV, `4` curr norm/rough, `5` prev norm/rough, `6` hist sig, `7` hist meta, `8` out sig `rgba16f`, `9` out meta `rg16f` |
+| `verglas_depth_dilate.comp` | `VerglasDepthDilatePush` (48) | `0` depth, `1` MV, `2` out dilated MV `rg16f`, `3` out stability `rg16f` |
 | `verglas_optflow_pyr.comp` | `VerglasOptFlowPush` (48) | `0` prev luma, `1` curr luma, `2` coarse flow, `3` out flow `rgba16f` |
+| `verglas_pt_probes.comp` | `VerglasPtSceneUbo` (304), `VerglasPtProbeUbo` (128) | `0` env cube, `1` scene UBO, `2` probe UBO, `3` TLAS nodes, `4` TLAS insts, `5` BLAS nodes, `6` BLAS tris, `7` point lights, `8` in probes, `9` out probes |
+| `verglas_pt_probes_rq.comp` | `VerglasPtSceneUbo` (304), `VerglasPtProbeUbo` (128) | `0` env cube, `1` scene UBO, `2` probe UBO, `3` `accelerationStructureEXT` TLAS, `4` inst meta, `5` BLAS tris, `6` point lights, `7` in probes, `8` out probes |
+| `verglas_pt_trace.comp` | `VerglasPtSceneUbo` (304), `VerglasPtProbeUbo` (128) | `0` HDR, `1` gbuf mat, `2` gbuf albedo, `3` depth, `4` env cube, `5` Hi-Z, `6` scene UBO, `7` probe UBO, `8` TLAS nodes, `9` TLAS insts, `10` BLAS nodes, `11` BLAS tris, `12` lights, `13` probes, `14` out diff `rgba16f`, `15` out spec `rgba16f` |
+| `verglas_pt_trace_rq.comp` | `VerglasPtSceneUbo` (304), `VerglasPtProbeUbo` (128) | `0` HDR, `1` gbuf mat, `2` gbuf albedo, `3` depth, `4` env cube, `5` Hi-Z, `6` scene UBO, `7` probe UBO, `8` `accelerationStructureEXT` TLAS, `9` inst meta, `10` BLAS tris, `11` lights, `12` probes, `13` out diff `rgba16f`, `14` out spec `rgba16f` |
+| `verglas_pt_temporal.comp` | `VerglasPtTemporalPush` (48) | `0` raw diff, `1` raw spec, `2` gbuf mat, `3` depth, `4` MV, `5` hist diff, `6` hist spec, `7` hist meta, `8` prev gbuf, `9` out diff, `10` out spec, `11` out meta `rg16f`, `12` out gbuf |
+| `verglas_pt_atrous.comp` | `VerglasPtAtrousPush` (48) | `0` in diff, `1` in spec, `2` gbuf mat, `3` depth, `4` meta, `5` out diff `rgba16f`, `6` out spec `rgba16f` |
+| `verglas_pt_compose.comp` | `VerglasPtComposePush` (48), `VerglasPtSceneUbo` (304) | `0` local HDR, `1` gbuf mat, `2` gbuf albedo, `3` depth, `4` pt diff, `5` pt spec, `6` BRDF LUT, `7` prefilter cube, `8` scene UBO, `9` out HDR `rgba16f` |
 
-In `verglas_temporal.comp`, `reset_history` bit `0` resets temporal history, bit `1` selects reversed-Z depth, bit `2` disables perceptual weighting, and bit `3` disables velocity-factor suppression. In `verglas_framegen.comp`, `flags` bit `0` resets on scene cut, bit `1` selects reversed-Z depth, bit `2` selects legacy current-frame fallback, and bit `3` treats `u_curr_frame.a` as an additional UI exclusion mask.
+In `verglas_temporal.comp`, `reset_history` bit `0` resets history, bit `1` enables reversed-Z depth, bit `2` disables perceptual weighting, and bit `3` disables velocity-factor suppression. In `verglas_framegen.comp`, `flags` bit `0` resets on scene cut, bit `1` enables reversed-Z depth, bit `2` selects current-frame fallback, and bit `3` treats `u_curr_frame.a` as a UI exclusion mask.
 
 ## Building & Testing
 
+Run the full H, C99, shader, V, and HV verification suite with `make`:
+
 ```sh
-hlc test -I src tests/
-hlc --shared --no-gc -O2 --emit-c-header build/verglas.h src/verglas.hln -o build/libverglas.so
-hlc --freestanding -c -O2 src/verglas.hln -o build/verglas.o
-hlc -O3 --no-gc -I src tools/verglas_bench.hln -o build/verglas_bench
+make test
 ```
 
-Compile all compute shaders to SPIR-V (and validate with `spirv-val` or cross-compile to HLSL/MSL/WGSL when `spirv-cross` or `naga` are installed):
+Individual targets and commands:
 
 ```sh
+# H freestanding core, shared library, and unit tests
+hlc test -I src tests
+hlc --shared --no-gc -O2 -I src src/verglas.hln -o build/libverglas.so
+hlc --freestanding -c -O2 -I src src/verglas.hln -o build/verglas.o
+
+# Compute shaders (Vulkan 1.2 enabled automatically for *_rq.comp)
 ./scripts/build_shaders.sh
+
+# V bindings and cross-platform CLI
+v test bindings/v/verglas/
+v -prod tools/verglas_cli.v -o build/verglas-cli
+./build/verglas-cli info
+./build/verglas-cli build-shaders
+./build/verglas-cli inspect-spv build/shaders
+
+# HV sandboxed SPIR-V artifact verifier
+hvc check --policy=strict tools/verglas_verify.hlv
+hvc build --policy=strict tools/verglas_verify.hlv -o build/verglas-verify
+./build/verglas-verify
 ```
 
 ## License

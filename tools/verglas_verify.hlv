@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Dual-plane HV ("H Vigil") sandboxed SPIR-V artifact verifier.
+# Executes inside an OS-locked Target process (seccomp-bpf + Landlock on Linux,
+# Capsicum on FreeBSD, Seatbelt on macOS, Restricted Token + Job Object on
+# Windows) with read-only capability strictly scoped to build/shaders/.
+
+import "std/hv" as hv
+import "std/str" as str
+
+meta VerglasShaderWarden
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.abort("Verglas verifier denied out-of-policy intent call")
+  end
+
+  on Event.residual_exceeded(cid, res_bits) do |ev|
+    return Action.abort("Verglas verifier denied opaque FFI residual taint")
+  end
+
+  on Event.branch_budget_exceeded(cid, pc_bits) do |ev|
+    return Action.abort("Verglas verifier exceeded control-flow taint budget")
+  end
+end
+
+@[sanitizer]
+@[max_branch_bits(6)]
+def validate_spv_header(raw: Array[U8]~net_untrusted) -> Result[U32~trusted, HvErr]
+  if raw.len < 20
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  # Little-endian SPIR-V magic: 0x07230203 -> bytes 0x03, 0x02, 0x23, 0x07
+  if raw[0] != 0x03 or raw[1] != 0x02 or raw[2] != 0x23 or raw[3] != 0x07
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  # SPIR-V version word: 0x00_MM_mm_00 (major == 1, minor in 0..6, reserved bytes == 0)
+  if raw[4] != 0 or raw[6] != 1 or raw[7] != 0 or raw[5] > 6
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  # Reserved header word (bytes 16..19) must be zero.
+  if raw[16] != 0 or raw[17] != 0 or raw[18] != 0 or raw[19] != 0
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  # ID bound (bytes 12..15) must be non-zero.
+  bound: U32 = raw[12].to_u32 | (raw[13].to_u32 << 8) | (raw[14].to_u32 << 16) | (raw[15].to_u32 << 24)
+  if bound == 0
+    return Result[U32~trusted, HvErr].err(HvErr.sanitize_rejected)
+  end
+  Result[U32~trusted, HvErr].ok(bound.declassify_trusted)
+end
+
+def verify_shader_dir() -> Result[U32, HvErr]
+  verified: U32 = 0
+  with_intent(
+    label: "verglas_spv_verify",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "build/shaders/",
+    max_ops: 64,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    names = Fs.list_dir(ctx, "build/shaders")?
+    i: Usize = 0
+    while i < names.len
+      name = names[i]
+      if str.ends_with(name, ".spv")
+        full_path = "build/shaders/" + name
+        st = Fs.stat(ctx, full_path)?
+        if st.is_dir != 0 or st.size < 20 or (st.size % 4) != 0
+          puts("FAIL #{name}: invalid SPIR-V file size #{st.size}")
+          return Result[U32, HvErr].err(HvErr.sanitize_rejected)
+        end
+        raw = Fs.read_bytes(ctx, full_path)?
+        bound = validate_spv_header(raw)?
+        puts("PASS #{name} (bytes=#{st.size}, bound=#{bound})")
+        verified += 1
+      end
+      i += 1
+    end
+  end
+  if verified == 0
+    puts("FAIL no .spv artifacts found under build/shaders/")
+    return Result[U32, HvErr].err(HvErr.io_error)
+  end
+  Result[U32, HvErr].ok(verified)
+end
+
+def main() -> I32
+  res = verify_shader_dir()
+  match res
+  when .ok(count)
+    puts("OK   HV sandbox verified #{count} SPIR-V shader(s) under Cap.fs_read")
+    return 0
+  when .err(e)
+    puts("FAIL HV verifier aborted with HvErr=#{e.to_u16}")
+    return 1
+  end
+end
