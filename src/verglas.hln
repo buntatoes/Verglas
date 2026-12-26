@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 buntatoes
 #
-# verglas: freestanding temporal upscaling, spatial sharpening, frame
-# generation, and Fast-RT ray-tracing core library with C ABI exports.
-
-import "verglas_pt"
+# verglas: freestanding temporal upscaling, spatial sharpening, and frame
+# generation core library in H with C ABI exports (links with src/verglas_pt.v).
 
 priv const vg_abi_version_val: U32 = 1
 priv const vg_min_render_dim: U32 = 64

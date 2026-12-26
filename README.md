@@ -14,8 +14,8 @@ Real-time temporal upscaling, frame generation, and hybrid ray tracing written i
 
 Verglas splits its runtime, tooling, and verification across four layers:
 
-- **H core (`src/*.hln`, `include/verglas.h`):** Freestanding, `@[nogc]` runtime library (`libverglas.so` and `verglas.o`) with a C99 ABI and zero libc, libm, or GC dependencies. Handles quality presets, Halton(2, 3) jitter, dynamic resolution scaling, scene-cut detection, reactive masks, optical-flow pacing, 2-level SAH BVH construction, and cascaded L1 spherical-harmonics probe volumes.
-- **V bindings & CLI (`bindings/v/verglas/`, `tools/verglas_cli.v`):** Native V wrapper module linked directly against `build/verglas.o`, plus `verglas-cli` for querying live ABI presets, compiling compute shaders to SPIR-V, and inspecting compiled SPIR-V headers.
+- **H core (`src/*.hln`, `include/verglas.h`):** Freestanding, `@[nogc]` upscaling and frame-generation library (`verglas_core.o`) with zero libc, libm, or GC dependencies. Handles quality presets, Halton(2, 3) jitter, dynamic resolution scaling, scene-cut detection, reactive masks, specular/volumetric denoising, optical flow, and frame pacing.
+- **V Fast-RT core, bindings & CLI (`src/verglas_pt.v`, `bindings/v/verglas/`, `tools/verglas_cli.v`):** Freestanding zero-GC (`-gc none -no-builtin`) Fast-RT implementation (`verglas_pt.o`) covering 2-level SAH BVH construction, CPU reference tracing, cascaded L1 spherical-harmonics probe volumes, R2 sampling, and the 32-bit render-settings codec. Links with `verglas_core.o` into a unified C99 ABI (`libverglas.so`, `libverglas.a`, `verglas.o`), alongside native V bindings and `verglas-cli` for ABI inspection and shader builds.
 - **HV verifier (`tools/verglas_verify.hlv`):** Sandboxed SPIR-V artifact verifier built with HV ("H Vigil") under `--policy=strict`. Runs inside a locked-down dual-plane Target process with `Cap.fs_read` scoped strictly to `build/shaders/`.
 - **Vulkan compute shaders (`shaders/*.comp`):** 16 compute shaders covering spatial/temporal upscaling, sharpening, optical flow, frame interpolation, denoising, and Fast-RT path tracing (both `VK_KHR_ray_query` and software compute BVH paths).
 
@@ -34,7 +34,7 @@ Verglas splits its runtime, tooling, and verification across four layers:
 
 ### Fast-RT Hybrid Path Tracing
 
-- Freestanding 2-level SAH BVH builder (BLAS + TLAS), CPU reference ray tracer, R2 quasi-random sampling, and 32-bit render-settings codec (`src/verglas_pt.hln`).
+- Freestanding 2-level SAH BVH builder (BLAS + TLAS), CPU reference ray tracer, R2 quasi-random sampling, and 32-bit render-settings codec implemented in zero-GC V (`src/verglas_pt.v`).
 - Dual-backend GPU ray tracing: Vulkan 1.2 `VK_KHR_ray_query` (`verglas_pt_trace_rq.comp`, `verglas_pt_probes_rq.comp`) with an automatic Vulkan 1.0 software BVH compute fallback (`verglas_pt_trace.comp`, `verglas_pt_probes.comp`).
 - Cascaded world-space L1 spherical-harmonics irradiance probe volume (two toroidal `32x10x32` cascades at `2.25m` and `6.75m` spacing, 20,480 probes total), screen-space Hi-Z first-hit reflection tracing, optional checkerboard scheduling, temporal reprojection (`verglas_pt_temporal.comp`), 3x3 edge-avoiding a-trous denoising (`verglas_pt_atrous.comp`), and physically based compositing (`verglas_pt_compose.comp`).
 
@@ -74,20 +74,21 @@ make test
 Individual targets and commands:
 
 ```sh
-# H freestanding core, shared library, and unit tests
+# H core tests and freestanding object
 hlc test -I src tests
-hlc --shared --no-gc -O2 -I src src/verglas.hln -o build/libverglas.so
-hlc --freestanding -c -O2 -I src src/verglas.hln -o build/verglas.o
+hlc --freestanding --pic -c -O2 -I src src/verglas.hln -o build/verglas_core.o
 
-# Compute shaders (Vulkan 1.2 enabled automatically for *_rq.comp)
-./scripts/build_shaders.sh
-
-# V bindings and cross-platform CLI
+# V Fast-RT core, combined H+V libraries, bindings, and CLI
+v test src/
+make lib static freestanding
 v test bindings/v/verglas/
 v -prod tools/verglas_cli.v -o build/verglas-cli
 ./build/verglas-cli info
 ./build/verglas-cli build-shaders
 ./build/verglas-cli inspect-spv build/shaders
+
+# Compute shaders (Vulkan 1.2 enabled automatically for *_rq.comp)
+./scripts/build_shaders.sh
 
 # HV sandboxed SPIR-V artifact verifier
 hvc check --policy=strict tools/verglas_verify.hlv
